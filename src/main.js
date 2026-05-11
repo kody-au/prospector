@@ -55,8 +55,16 @@ class MainScene extends Phaser.Scene {
       })
       .setScrollFactor(0)
 
+    this.signalText = this.add
+      .text(14, 30, '', {
+        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+        fontSize: '13px',
+        color: '#9b947f'
+      })
+      .setScrollFactor(0)
+
     this.helpText = this.add
-      .text(14, 34, 'WASD move • Space dig', {
+      .text(14, 50, 'WASD move • Space dig', {
         fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
         fontSize: '13px',
         color: '#9b947f'
@@ -65,13 +73,63 @@ class MainScene extends Phaser.Scene {
 
     // Leaderboard panel (top 5 by weight)
     this.leaderboardText = this.add
-      .text(14, 60, 'Top Nuggets\n—', {
+      .text(14, 78, 'Top Nuggets\n—', {
         fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
         fontSize: '13px',
         color: '#d9d2b6',
         lineSpacing: 6
       })
       .setScrollFactor(0)
+
+    // Simple procedural beep (no external audio files)
+    this.nextBeepAtMs = 0
+    this.audioCtx = null
+    this.audioEnabled = false
+    this.armAudioOnFirstGesture()
+  }
+
+  armAudioOnFirstGesture() {
+    const enable = () => {
+      if (this.audioEnabled) return
+      const Ctx = window.AudioContext || window.webkitAudioContext
+      if (!Ctx) return
+      this.audioCtx = new Ctx()
+      this.audioEnabled = true
+    }
+
+    // Browsers require a user gesture before audio can play.
+    this.input.once('pointerdown', enable)
+    this.input.keyboard.once('keydown', enable)
+  }
+
+  beep(frequencyHz, durationMs = 55) {
+    if (!this.audioEnabled || !this.audioCtx) return
+
+    // If the context is suspended, try to resume on next beep.
+    if (this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {})
+      return
+    }
+
+    const t0 = this.audioCtx.currentTime
+    const t1 = t0 + durationMs / 1000
+
+    const osc = this.audioCtx.createOscillator()
+    const gain = this.audioCtx.createGain()
+
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(frequencyHz, t0)
+
+    // Quick click-free envelope
+    gain.gain.setValueAtTime(0.0001, t0)
+    gain.gain.exponentialRampToValueAtTime(0.06, t0 + 0.01)
+    gain.gain.exponentialRampToValueAtTime(0.0001, t1)
+
+    osc.connect(gain)
+    gain.connect(this.audioCtx.destination)
+
+    osc.start(t0)
+    osc.stop(t1)
   }
 
   addTerrainNoise(worldWidth, worldHeight) {
@@ -208,6 +266,13 @@ class MainScene extends Phaser.Scene {
     return Math.round(eased * 100)
   }
 
+  signalLabelFromDistance(distance) {
+    if (!Number.isFinite(distance)) return 'No signal'
+    if (distance <= 90) return 'Dig now'
+    if (distance <= 260) return 'Signal strong'
+    return 'Signal weak'
+  }
+
   tryDig() {
     const px = this.player.x
     const py = this.player.y
@@ -309,6 +374,45 @@ class MainScene extends Phaser.Scene {
     const nearest = this.nearestGoldDistance(this.player.x, this.player.y)
     const detector = this.detectorValueFromDistance(nearest)
     this.detectorText.setText(`Detector: ${detector}`)
+    this.signalText.setText(this.signalLabelFromDistance(nearest))
+
+    // Subtle visual pulse when close
+    if (detector >= 75) {
+      const t = this.time.now * 0.014
+      const s = 1 + 0.06 * (0.5 + 0.5 * Math.sin(t))
+      this.detectorText.setScale(s)
+    } else {
+      this.detectorText.setScale(1)
+    }
+
+    // Beep rate + pitch based on distance to hidden gold
+    if (Number.isFinite(nearest)) {
+      const maxRange = 700
+      const closeness = Phaser.Math.Clamp(1 - nearest / maxRange, 0, 1) // 0..1
+
+      // Faster beeps as you approach
+      const intervalMs = Phaser.Math.Linear(900, 120, closeness * closeness)
+
+      // Slight pitch rise when very close
+      const closeBoost = Phaser.Math.Clamp((closeness - 0.7) / 0.3, 0, 1)
+      const freq = Phaser.Math.Linear(420, 520, closeness) + closeBoost * 120
+
+      if (this.time.now >= this.nextBeepAtMs) {
+        this.beep(freq, 55)
+        this.nextBeepAtMs = this.time.now + intervalMs
+
+        // Tiny "thump" on the detector when it beeps and you're close
+        if (detector >= 65) {
+          this.tweens.add({
+            targets: this.detectorText,
+            scale: 1.12,
+            duration: 70,
+            yoyo: true,
+            ease: 'Sine.easeOut'
+          })
+        }
+      }
+    }
 
     // Dig action
     if (Phaser.Input.Keyboard.JustDown(this.digKey)) {
