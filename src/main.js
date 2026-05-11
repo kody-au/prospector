@@ -38,6 +38,9 @@ class MainScene extends Phaser.Scene {
     this.physics.add.existing(this.player)
     this.player.body.setCollideWorldBounds(true)
 
+    // Brief movement lock after successful digs (game feel)
+    this.movementPausedUntilMs = 0
+
     // WASD movement
     this.keys = this.input.keyboard.addKeys('W,A,S,D')
     this.digKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE)
@@ -48,40 +51,15 @@ class MainScene extends Phaser.Scene {
     // Optional: zoom out a touch so movement feels nicer
     this.cameras.main.setZoom(0.92)
 
-    // Simple detector UI (fixed to the screen)
-    this.detectorText = this.add
-      .text(14, 12, '', {
-        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-        fontSize: '16px',
-        color: '#d9d2b6'
-      })
-      .setScrollFactor(0)
-
-    this.signalText = this.add
-      .text(14, 30, '', {
-        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-        fontSize: '13px',
-        color: '#9b947f'
-      })
-      .setScrollFactor(0)
-
-    this.helpText = this.add
-      .text(14, 50, 'WASD move • Space dig', {
-        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-        fontSize: '13px',
-        color: '#9b947f'
-      })
-      .setScrollFactor(0)
-
-    // Leaderboard panel (top 5 by weight)
-    this.leaderboardText = this.add
-      .text(14, 78, 'Top Nuggets\n—', {
-        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-        fontSize: '13px',
-        color: '#d9d2b6',
-        lineSpacing: 6
-      })
-      .setScrollFactor(0)
+    // HTML HUD overlay (above the canvas)
+    // We use regular HTML for crisp text and keep Phaser text only for in-world popups.
+    this.hud = {
+      detector: document.getElementById('hud-detector'),
+      signal: document.getElementById('hud-signal'),
+      help: document.getElementById('hud-help'),
+      leaderboard: document.getElementById('hud-leaderboard'),
+      fps: document.getElementById('hud-fps')
+    }
 
     // Simple procedural beep (no external audio files)
     this.nextBeepAtMs = 0
@@ -97,20 +75,20 @@ class MainScene extends Phaser.Scene {
     this.cachedCloseness = 0
     this.nextDetectorUpdateAtMs = 0
 
-    // FPS counter (top-right)
-    this.fpsText = this.add
-      .text(this.scale.width - 12, 12, 'FPS: --', {
-        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-        fontSize: '13px',
-        color: '#9b947f'
-      })
-      .setOrigin(1, 0)
-      .setScrollFactor(0)
+    // FPS counter update timing (HTML)
     this.nextFpsUpdateAtMs = 0
 
-    this.scale.on('resize', () => {
-      this.fpsText.setPosition(this.scale.width - 12, 12)
-    })
+    // Initialize HUD once
+    this.hudSet('detector', '0')
+    this.hudSet('signal', 'Signal weak')
+    this.hudSet('help', 'WASD move • Space dig')
+    this.hudSet('leaderboard', 'Top Nuggets\n—')
+    this.hudSet('fps', 'FPS: --')
+  }
+
+  hudSet(key, value) {
+    const el = this.hud?.[key]
+    if (el) el.textContent = value
   }
 
   armAudioOnFirstGesture() {
@@ -490,6 +468,33 @@ class MainScene extends Phaser.Scene {
     return { name: 'Common', color: '#b8b19a', multiplier: 1.0 }
   }
 
+  nuggetNameFrom(found) {
+    // Simple deterministic-ish name from location + rarity (no extra state needed).
+    const adjectives = {
+      Common: ['Dusty', 'Dull', 'Quiet', 'Small'],
+      Uncommon: ['Warm', 'Bright', 'Lucky', 'Clean'],
+      Rare: ['Gleaming', 'Fine', 'Sharp', 'Golden'],
+      Epic: ['Radiant', 'Ancient', 'Royal', 'Sunlit'],
+      Legendary: ['Mythic', 'Sovereign', 'Starborn', 'Eternal']
+    }
+
+    const nouns = ['Nugget', 'Flake', 'Chunk', 'Lump', 'Shard']
+
+    const seed = `${found.x.toFixed(1)}:${found.y.toFixed(1)}:${found.rarity.name}`
+    const rng = new Phaser.Math.RandomDataGenerator([seed])
+    const adjList = adjectives[found.rarity.name] || adjectives.Common
+    const adj = adjList[rng.integerInRange(0, adjList.length - 1)]
+    const noun = nouns[rng.integerInRange(0, nouns.length - 1)]
+
+    // Tiny extra flair for big nuggets
+    if (found.weightGrams >= 10 && rng.frac() < 0.5) {
+      const tags = ['of the Creek', 'from the Flats', 'of Old Soil', 'of the Ridge']
+      return `${adj} ${noun} ${tags[rng.integerInRange(0, tags.length - 1)]}`
+    }
+
+    return `${adj} ${noun}`
+  }
+
   valueFromWeight(weightGrams, rarity) {
     // Simple arcade-y value (not real gold pricing)
     const basePerGram = 12
@@ -504,7 +509,7 @@ class MainScene extends Phaser.Scene {
 
   updateLeaderboardUI() {
     if (this.foundNuggets.length === 0) {
-      this.leaderboardText.setText('Top Nuggets\n—')
+      this.hudSet('leaderboard', 'Top Nuggets\n—')
       return
     }
 
@@ -515,7 +520,7 @@ class MainScene extends Phaser.Scene {
       const n = top[i]
       lines.push(`${i + 1}. ${this.formatGrams(n.weightGrams)} • ${n.rarity.name}`)
     }
-    this.leaderboardText.setText(lines.join('\n'))
+    this.hudSet('leaderboard', lines.join('\n'))
   }
 
   nearestGoldDistance(x, y) {
@@ -570,8 +575,70 @@ class MainScene extends Phaser.Scene {
       this.foundNuggets.push(found)
       this.updateLeaderboardUI()
 
-      // Nugget popup near the player (screen-space)
-      const label = `${found.rarity.name} nugget\n${this.formatGrams(found.weightGrams)} • $${found.value}`
+      // Pause movement briefly on a successful dig (feel)
+      this.movementPausedUntilMs = Math.max(this.movementPausedUntilMs, this.time.now + 220)
+
+      const nuggetName = this.nuggetNameFrom(found)
+
+      // Satisfying reveal animation (cheap, happens rarely)
+      found.node.setScale(0.6)
+      found.ring.setScale(0.6)
+      found.node.setAlpha(0.0)
+      found.ring.setAlpha(0.0)
+
+      this.tweens.add({
+        targets: [found.node, found.ring],
+        alpha: { from: 0, to: 1 },
+        scale: { from: 0.6, to: 1.05 },
+        duration: 260,
+        ease: 'Sine.easeOut',
+        yoyo: true
+      })
+
+      // Short shake for rare+ finds
+      const rareShake = found.rarity.name === 'Rare' || found.rarity.name === 'Epic' || found.rarity.name === 'Legendary'
+      if (rareShake) {
+        const intensity = found.rarity.name === 'Legendary' ? 0.010 : found.rarity.name === 'Epic' ? 0.007 : 0.005
+        this.cameras.main.shake(140, intensity)
+      }
+
+      // Global-style announcement for very large nuggets
+      if (found.weightGrams >= 30) {
+        // Keep announcement in HTML for crispness
+        const hud = document.getElementById('hud')
+        if (hud) {
+          let banner = document.getElementById('hud-announce')
+          if (!banner) {
+            banner = document.createElement('div')
+            banner.id = 'hud-announce'
+            banner.style.position = 'fixed'
+            banner.style.left = '50%'
+            banner.style.top = '12%'
+            banner.style.transform = 'translateX(-50%)'
+            banner.style.pointerEvents = 'none'
+            banner.style.textAlign = 'center'
+            banner.style.fontFamily = 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
+            banner.style.fontSize = '22px'
+            banner.style.lineHeight = '1.15'
+            banner.style.color = '#ffe08a'
+            banner.style.textShadow = '0 2px 0 rgba(0,0,0,0.35)'
+            banner.style.opacity = '0'
+            banner.style.transition = 'opacity 180ms ease'
+            hud.appendChild(banner)
+          }
+
+          banner.textContent = `LEGENDARY STRIKE\n${nuggetName} • ${this.formatGrams(found.weightGrams)}`
+          banner.style.whiteSpace = 'pre'
+          banner.style.opacity = '1'
+          clearTimeout(this.announceTimeout)
+          this.announceTimeout = setTimeout(() => {
+            banner.style.opacity = '0'
+          }, 1400)
+        }
+      }
+
+      // Nugget popup (screen-space)
+      const label = `${nuggetName}\n${found.rarity.name} • ${this.formatGrams(found.weightGrams)} • $${found.value}`
       const popup = this.add
         .text(0, 0, label, {
           fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
@@ -580,8 +647,10 @@ class MainScene extends Phaser.Scene {
           align: 'center'
         })
         .setScrollFactor(0)
+        .setResolution(Math.min(2, window.devicePixelRatio || 1))
 
       popup.setPosition(this.scale.width / 2 - popup.width / 2, this.scale.height * 0.18)
+      popup.setPosition(Math.round(popup.x), Math.round(popup.y))
 
       this.tweens.add({
         targets: popup,
@@ -592,15 +661,6 @@ class MainScene extends Phaser.Scene {
         onComplete: () => popup.destroy()
       })
 
-      // Tiny pulse on the revealed ring
-      this.tweens.add({
-        targets: found.ring,
-        scale: { from: 0.7, to: 1.1 },
-        alpha: { from: 0.2, to: 0.85 },
-        duration: 450,
-        yoyo: true,
-        ease: 'Sine.easeInOut'
-      })
     } else {
       // Quiet "dig" feedback without cluttering the screen
       const miss = this.add
@@ -610,8 +670,10 @@ class MainScene extends Phaser.Scene {
           color: '#9b947f'
         })
         .setScrollFactor(0)
+        .setResolution(Math.min(2, window.devicePixelRatio || 1))
 
       miss.setPosition(this.scale.width / 2 - miss.width / 2, this.scale.height * 0.18)
+      miss.setPosition(Math.round(miss.x), Math.round(miss.y))
       this.tweens.add({
         targets: miss,
         alpha: 0,
@@ -640,7 +702,12 @@ class MainScene extends Phaser.Scene {
       vy *= inv
     }
 
-    body.setVelocity(vx * speed, vy * speed)
+    // Movement lock after successful dig
+    if (this.time.now < this.movementPausedUntilMs) {
+      body.setVelocity(0, 0)
+    } else {
+      body.setVelocity(vx * speed, vy * speed)
+    }
 
     // Only run detector distance checks every 200ms (5 times per second)
     if (this.time.now >= this.nextDetectorUpdateAtMs) {
@@ -654,19 +721,22 @@ class MainScene extends Phaser.Scene {
       const maxRange = 700
       this.cachedCloseness = Phaser.Math.Clamp(1 - nearest / maxRange, 0, 1)
 
-      this.detectorText.setText(`Detector: ${detector}`)
-      this.signalText.setText(this.cachedSignal)
+      this.hudSet('detector', String(detector))
+      this.hudSet('signal', this.cachedSignal)
 
       this.nextDetectorUpdateAtMs = this.time.now + 200
     }
 
-    // Subtle visual pulse when close
-    if (this.cachedDetector >= 75) {
-      const t = this.time.now * 0.014
-      const s = 1 + 0.06 * (0.5 + 0.5 * Math.sin(t))
-      this.detectorText.setScale(s)
-    } else {
-      this.detectorText.setScale(1)
+    // Subtle HTML pulse when close (no layout thrash: just opacity)
+    const detEl = this.hud?.detector
+    if (detEl) {
+      if (this.cachedDetector >= 75) {
+        const t = this.time.now * 0.014
+        const a = 0.85 + 0.15 * (0.5 + 0.5 * Math.sin(t))
+        detEl.style.opacity = String(a)
+      } else {
+        detEl.style.opacity = '1'
+      }
     }
 
     // Beep rate + pitch based on distance to hidden gold
@@ -687,18 +757,20 @@ class MainScene extends Phaser.Scene {
       }
     }
 
-    // Tiny "thump" without spawning tweens every beep
-    if (this.cachedDetector >= 65) {
-      const dt = this.time.now - this.lastBeepAtMs
-      if (dt >= 0 && dt < 90) {
-        this.detectorText.setScale(Math.max(this.detectorText.scaleX, 1.12))
+    // Tiny "thump" (no scaling): brighten briefly after a beep
+    if (detEl) {
+      if (this.cachedDetector >= 65) {
+        const dt = this.time.now - this.lastBeepAtMs
+        detEl.style.color = dt >= 0 && dt < 90 ? '#ffe08a' : '#d9d2b6'
+      } else {
+        detEl.style.color = '#d9d2b6'
       }
     }
 
     // FPS counter update (4Hz)
     if (this.time.now >= this.nextFpsUpdateAtMs) {
       const fps = this.game.loop.actualFps
-      this.fpsText.setText(`FPS: ${Math.round(fps)}`)
+      this.hudSet('fps', `FPS: ${Math.round(fps)}`)
       this.nextFpsUpdateAtMs = this.time.now + 250
     }
 
@@ -713,6 +785,11 @@ new Phaser.Game({
   type: Phaser.AUTO,
   parent: 'app',
   backgroundColor: '#1f2418', // dark earthy background
+  render: {
+    pixelArt: true,
+    antialias: false,
+    roundPixels: true
+  },
   physics: {
     default: 'arcade',
     arcade: {

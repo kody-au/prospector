@@ -5,9 +5,84 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>prospector</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+        background: #1f2418;
+      }
+
+      #app {
+        height: 100%;
+      }
+
+      /* HUD overlay above the Phaser canvas */
+      #hud {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: #d9d2b6;
+        text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+      }
+
+      #hud .panel {
+        position: absolute;
+        left: 14px;
+        top: 12px;
+        display: grid;
+        gap: 6px;
+        font-size: 13px;
+        line-height: 1.2;
+      }
+
+      #hud .detector {
+        font-size: 16px;
+        color: #d9d2b6;
+      }
+
+      #hud .signal {
+        color: #9b947f;
+      }
+
+      #hud .help {
+        color: #9b947f;
+      }
+
+      #hud .leaderboard {
+        margin-top: 8px;
+        white-space: pre;
+        color: #d9d2b6;
+      }
+
+      #hud .fps {
+        position: absolute;
+        right: 12px;
+        top: 12px;
+        color: #9b947f;
+        font-size: 13px;
+      }
+
+      /* Keep canvas pixels crisp when browser scales it */
+      canvas {
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>
+    <div id="hud" aria-hidden="true">
+      <div class="panel">
+        <div class="detector">Detector: <span id="hud-detector">0</span></div>
+        <div class="signal" id="hud-signal">Signal weak</div>
+        <div class="help" id="hud-help">WASD move • Space dig</div>
+        <div class="leaderboard" id="hud-leaderboard">Top Nuggets
+—</div>
+      </div>
+      <div class="fps" id="hud-fps">FPS: --</div>
+    </div>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>
