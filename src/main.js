@@ -7,27 +7,29 @@ document.body.style.background = '#1f2418' // dark earthy fallback behind the ca
 class MainScene extends Phaser.Scene {
   create() {
     // Large world size (in pixels)
-    const worldWidth = 4000
-    const worldHeight = 3000
+    const worldWidth = 9000
+    const worldHeight = 7000
 
     // Physics + camera bounds match the world
     this.physics.world.setBounds(0, 0, worldWidth, worldHeight)
     this.cameras.main.setBounds(0, 0, worldWidth, worldHeight)
 
-    // Add a subtle border so you can find the world edges
-    const border = this.add.rectangle(
-      worldWidth / 2,
-      worldHeight / 2,
-      worldWidth,
-      worldHeight
-    )
-    border.setStrokeStyle(6, 0x2f3524, 1)
+    // Biggest performance issue (before this refactor):
+    // We were drawing tens of thousands of shapes using Phaser Graphics (terrain speckles, props, creek lines).
+    // Graphics keeps all those primitives and re-renders them every frame, which tanks FPS.
+    // Fix: bake the whole terrain/decor into a small grid of static background images (tile textures).
 
-    // Minimal, atmospheric terrain noise (drawn once)
-    this.addTerrainNoise(worldWidth, worldHeight)
+    // Dry creeks (gold tends to be near these)
+    this.creeks = this.generateCreeks(worldWidth, worldHeight, 4)
+
+    // Pre-generate prop placements once (we'll draw them into the baked background)
+    const props = this.generatePropsData(worldWidth, worldHeight, this.creeks)
+
+    // Bake the entire world background into tile textures (few images, very cheap to render)
+    this.buildBakedBackground(worldWidth, worldHeight, this.creeks, props)
 
     // Hidden gold nodes (player cannot see them until revealed)
-    this.goldNodes = this.spawnHiddenGoldNodes(worldWidth, worldHeight, 20)
+    this.goldNodes = this.spawnHiddenGoldNodes(worldWidth, worldHeight, 20, this.creeks)
     this.foundNuggets = []
 
     // Small square player
@@ -44,7 +46,7 @@ class MainScene extends Phaser.Scene {
     this.cameras.main.startFollow(this.player, true, 0.12, 0.12)
 
     // Optional: zoom out a touch so movement feels nicer
-    this.cameras.main.setZoom(1)
+    this.cameras.main.setZoom(0.92)
 
     // Simple detector UI (fixed to the screen)
     this.detectorText = this.add
@@ -83,9 +85,32 @@ class MainScene extends Phaser.Scene {
 
     // Simple procedural beep (no external audio files)
     this.nextBeepAtMs = 0
+    this.lastBeepAtMs = -Infinity
     this.audioCtx = null
     this.audioEnabled = false
     this.armAudioOnFirstGesture()
+
+    // Detector calculations can be expensive; cache and update at 5Hz (every 200ms).
+    this.cachedNearest = Infinity
+    this.cachedDetector = 0
+    this.cachedSignal = 'No signal'
+    this.cachedCloseness = 0
+    this.nextDetectorUpdateAtMs = 0
+
+    // FPS counter (top-right)
+    this.fpsText = this.add
+      .text(this.scale.width - 12, 12, 'FPS: --', {
+        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+        fontSize: '13px',
+        color: '#9b947f'
+      })
+      .setOrigin(1, 0)
+      .setScrollFactor(0)
+    this.nextFpsUpdateAtMs = 0
+
+    this.scale.on('resize', () => {
+      this.fpsText.setPosition(this.scale.width - 12, 12)
+    })
   }
 
   armAudioOnFirstGesture() {
@@ -132,36 +157,275 @@ class MainScene extends Phaser.Scene {
     osc.stop(t1)
   }
 
-  addTerrainNoise(worldWidth, worldHeight) {
-    // Seeded RNG so the "terrain" is stable on refresh
-    const rng = new Phaser.Math.RandomDataGenerator(['prospector'])
+  buildBakedBackground(worldWidth, worldHeight, creeks, props) {
+    const tileSize = 1024
+    const cols = Math.ceil(worldWidth / tileSize)
+    const rows = Math.ceil(worldHeight / tileSize)
 
-    const g = this.add.graphics()
+    // One group for all tiles (static by nature; nothing updates per frame)
+    this.backgroundTiles = this.add.group()
 
-    // Faint patches (very subtle), like darker soil / shadowed ground
-    g.fillStyle(0x15180f, 0.12)
-    for (let i = 0; i < 80; i++) {
-      const x = rng.realInRange(0, worldWidth)
-      const y = rng.realInRange(0, worldHeight)
-      const w = rng.realInRange(40, 140)
-      const h = rng.realInRange(30, 120)
-      g.fillRoundedRect(x - w / 2, y - h / 2, w, h, rng.realInRange(6, 18))
-    }
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        const x0 = tx * tileSize
+        const y0 = ty * tileSize
+        const w = Math.min(tileSize, worldWidth - x0)
+        const h = Math.min(tileSize, worldHeight - y0)
 
-    // Tiny speckles (subtle noise dots) across the whole world
-    const colors = [0x2a2f20, 0x303625, 0x262b1d, 0x3a402d]
-    for (let i = 0; i < 9000; i++) {
-      const x = rng.realInRange(0, worldWidth)
-      const y = rng.realInRange(0, worldHeight)
-      const c = colors[rng.integerInRange(0, colors.length - 1)]
-      const a = rng.realInRange(0.04, 0.12)
-      const r = rng.realInRange(0.6, 1.6)
-      g.fillStyle(c, a)
-      g.fillCircle(x, y, r)
+        const key = `bg_${tx}_${ty}`
+        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h, creeks, props))
+
+        const img = this.add.image(x0, y0, key).setOrigin(0, 0)
+        img.setDepth(-1000)
+        this.backgroundTiles.add(img)
+      }
     }
   }
 
-  spawnHiddenGoldNodes(worldWidth, worldHeight, count) {
+  renderBackgroundTileToCanvas(key, x0, y0, w, h, creeks, props) {
+    const canvas = document.createElement('canvas')
+    canvas.width = w
+    canvas.height = h
+    const ctx = canvas.getContext('2d', { alpha: false })
+
+    // Seed per tile so results are deterministic but varied
+    const rng = new Phaser.Math.RandomDataGenerator([`prospector-bg:${x0},${y0}`])
+
+    // Base fill (dark earthy)
+    ctx.fillStyle = '#1f2418'
+    ctx.fillRect(0, 0, w, h)
+
+    // Broad biome washes (few big soft rectangles)
+    const biomeColors = ['#242a1b', '#2a2f1d', '#2c2a1f']
+    for (let i = 0; i < 10; i++) {
+      const c = biomeColors[rng.integerInRange(0, biomeColors.length - 1)]
+      const rw = rng.realInRange(280, 980)
+      const rh = rng.realInRange(260, 900)
+      const rx = rng.realInRange(-rw * 0.2, w + rw * 0.2)
+      const ry = rng.realInRange(-rh * 0.2, h + rh * 0.2)
+      ctx.globalAlpha = rng.realInRange(0.06, 0.12)
+      ctx.fillStyle = c
+      this.fillRoundedRectCanvas(ctx, rx - rw / 2, ry - rh / 2, rw, rh, rng.realInRange(30, 90))
+    }
+
+    // Faint shadows (subtle terrain lumps)
+    ctx.globalAlpha = 0.10
+    ctx.fillStyle = '#12150d'
+    for (let i = 0; i < 26; i++) {
+      const rw = rng.realInRange(50, 220)
+      const rh = rng.realInRange(40, 180)
+      const rx = rng.realInRange(0, w)
+      const ry = rng.realInRange(0, h)
+      this.fillRoundedRectCanvas(ctx, rx - rw / 2, ry - rh / 2, rw, rh, rng.realInRange(10, 30))
+    }
+
+    // Creek strokes (only segments intersecting this tile)
+    ctx.globalAlpha = 0.22
+    ctx.strokeStyle = '#1a1d12'
+    ctx.lineWidth = 10
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    this.strokeCreeksOnTile(ctx, creeks, x0, y0, w, h)
+
+    ctx.globalAlpha = 0.10
+    ctx.strokeStyle = '#6b6046'
+    ctx.lineWidth = 4
+    this.strokeCreeksOnTile(ctx, creeks, x0, y0, w, h)
+
+    // Speckles (texture) — limited per tile to avoid massive CPU during bake
+    const speckleColors = ['#303625', '#262b1d', '#3a402d', '#2a2f20', '#332f23']
+    ctx.globalAlpha = 1
+    for (let i = 0; i < 2400; i++) {
+      const x = rng.realInRange(0, w)
+      const y = rng.realInRange(0, h)
+      const c = speckleColors[rng.integerInRange(0, speckleColors.length - 1)]
+      const a = rng.realInRange(0.03, 0.10)
+      const r = rng.realInRange(0.6, 1.8)
+      ctx.globalAlpha = a
+      ctx.fillStyle = c
+      ctx.beginPath()
+      ctx.arc(x, y, r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // Props baked into background (no GameObjects)
+    this.drawPropsOnTile(ctx, props, x0, y0, w, h)
+
+    ctx.globalAlpha = 1
+    return canvas
+  }
+
+  fillRoundedRectCanvas(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.min(w, h) / 2))
+    ctx.beginPath()
+    ctx.moveTo(x + rr, y)
+    ctx.arcTo(x + w, y, x + w, y + h, rr)
+    ctx.arcTo(x + w, y + h, x, y + h, rr)
+    ctx.arcTo(x, y + h, x, y, rr)
+    ctx.arcTo(x, y, x + w, y, rr)
+    ctx.closePath()
+    ctx.fill()
+  }
+
+  strokeCreeksOnTile(ctx, creeks, x0, y0, w, h) {
+    // Simple bounding-box reject to avoid doing work for far segments
+    const pad = 40
+    const minX = x0 - pad
+    const minY = y0 - pad
+    const maxX = x0 + w + pad
+    const maxY = y0 + h + pad
+
+    for (const creek of creeks) {
+      for (let i = 1; i < creek.length; i++) {
+        const a = creek[i - 1]
+        const b = creek[i]
+        const segMinX = Math.min(a.x, b.x)
+        const segMaxX = Math.max(a.x, b.x)
+        const segMinY = Math.min(a.y, b.y)
+        const segMaxY = Math.max(a.y, b.y)
+        if (segMaxX < minX || segMinX > maxX || segMaxY < minY || segMinY > maxY) continue
+
+        ctx.beginPath()
+        ctx.moveTo(a.x - x0, a.y - y0)
+        ctx.lineTo(b.x - x0, b.y - y0)
+        ctx.stroke()
+      }
+    }
+  }
+
+  generatePropsData(worldWidth, worldHeight, creeks) {
+    const rng = new Phaser.Math.RandomDataGenerator(['prospector-props'])
+    const props = { trees: [], rocks: [], debris: [] }
+
+    for (let i = 0; i < 420; i++) {
+      const x = rng.realInRange(40, worldWidth - 40)
+      const y = rng.realInRange(40, worldHeight - 40)
+      const creekDist = this.distanceToCreeks(x, y, creeks)
+      if (creekDist < 70 && rng.frac() < 0.7) continue
+      if (rng.frac() < 0.5) props.trees.push({ x, y, canopy: rng.realInRange(8, 14), trunkH: rng.realInRange(14, 24) })
+    }
+
+    for (let i = 0; i < 520; i++) {
+      const x = rng.realInRange(40, worldWidth - 40)
+      const y = rng.realInRange(40, worldHeight - 40)
+      props.rocks.push({ x, y, r: rng.realInRange(2, 6), a: rng.realInRange(0.18, 0.35) })
+    }
+
+    for (let i = 0; i < 110; i++) {
+      const x = rng.realInRange(80, worldWidth - 80)
+      const y = rng.realInRange(80, worldHeight - 80)
+      const creekDist = this.distanceToCreeks(x, y, creeks)
+      if (creekDist > 160) continue
+      if (rng.frac() < 0.5) {
+        props.debris.push({ kind: 'plank', x, y, w: rng.realInRange(14, 34), h: rng.realInRange(2, 4) })
+      } else {
+        props.debris.push({ kind: 'crate', x, y, s: rng.realInRange(10, 18) })
+      }
+    }
+
+    return props
+  }
+
+  drawPropsOnTile(ctx, props, x0, y0, w, h) {
+    // Trees
+    ctx.save()
+    for (const t of props.trees) {
+      const x = t.x - x0
+      const y = t.y - y0
+      if (x < -30 || y < -40 || x > w + 30 || y > h + 30) continue
+
+      ctx.globalAlpha = 0.5
+      ctx.fillStyle = '#3a2f22'
+      ctx.fillRect(x - 1, y + 3, 2, t.trunkH)
+      ctx.globalAlpha = 0.7
+      ctx.fillStyle = '#2f3a26'
+      ctx.beginPath()
+      ctx.arc(x, y, t.canopy, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // Rocks
+    for (const r of props.rocks) {
+      const x = r.x - x0
+      const y = r.y - y0
+      if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue
+
+      ctx.globalAlpha = r.a
+      ctx.fillStyle = '#3a3f31'
+      ctx.beginPath()
+      ctx.arc(x, y, r.r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // Debris
+    ctx.globalAlpha = 0.22
+    ctx.fillStyle = '#6b6046'
+    ctx.strokeStyle = '#6b6046'
+    ctx.lineWidth = 2
+    for (const d of props.debris) {
+      const x = d.x - x0
+      const y = d.y - y0
+      if (x < -40 || y < -40 || x > w + 40 || y > h + 40) continue
+
+      if (d.kind === 'plank') {
+        ctx.fillRect(x - d.w / 2, y - d.h / 2, d.w, d.h)
+      } else {
+        ctx.strokeRect(x - d.s / 2, y - d.s / 2, d.s, d.s)
+      }
+    }
+    ctx.restore()
+  }
+
+  generateCreeks(worldWidth, worldHeight, count) {
+    const rng = new Phaser.Math.RandomDataGenerator(['prospector-creeks'])
+    const creeks = []
+
+    for (let i = 0; i < count; i++) {
+      // Start somewhere near the left edge and meander to the right
+      let x = rng.realInRange(0, worldWidth * 0.15)
+      let y = rng.realInRange(worldHeight * 0.12, worldHeight * 0.88)
+      const points = [{ x, y }]
+
+      const steps = 18
+      for (let s = 0; s < steps; s++) {
+        x += rng.realInRange(worldWidth / steps * 0.75, worldWidth / steps * 1.05)
+        y += rng.realInRange(-220, 220)
+        y = Phaser.Math.Clamp(y, 120, worldHeight - 120)
+        points.push({ x: Phaser.Math.Clamp(x, 0, worldWidth), y })
+      }
+
+      creeks.push(points)
+    }
+
+    return creeks
+  }
+
+  distanceToCreeks(x, y, creeks) {
+    let best = Infinity
+    for (const creek of creeks) {
+      for (let i = 1; i < creek.length; i++) {
+        const a = creek[i - 1]
+        const b = creek[i]
+        const d = this.distancePointToSegment(x, y, a.x, a.y, b.x, b.y)
+        if (d < best) best = d
+      }
+    }
+    return best
+  }
+
+  distancePointToSegment(px, py, ax, ay, bx, by) {
+    const abx = bx - ax
+    const aby = by - ay
+    const apx = px - ax
+    const apy = py - ay
+    const abLen2 = abx * abx + aby * aby
+    const t = abLen2 === 0 ? 0 : Phaser.Math.Clamp((apx * abx + apy * aby) / abLen2, 0, 1)
+    const cx = ax + abx * t
+    const cy = ay + aby * t
+    return Phaser.Math.Distance.Between(px, py, cx, cy)
+  }
+
+  spawnHiddenGoldNodes(worldWidth, worldHeight, count, creeks) {
     const rng = new Phaser.Math.RandomDataGenerator(['prospector-gold'])
     const nodes = []
 
@@ -169,8 +433,16 @@ class MainScene extends Phaser.Scene {
     const margin = 80
 
     for (let i = 0; i < count; i++) {
-      const x = rng.realInRange(margin, worldWidth - margin)
-      const y = rng.realInRange(margin, worldHeight - margin)
+      // Bias spawns towards creeks (dry creek gold vibes)
+      let x = 0
+      let y = 0
+      for (let tries = 0; tries < 60; tries++) {
+        x = rng.realInRange(margin, worldWidth - margin)
+        y = rng.realInRange(margin, worldHeight - margin)
+        const d = this.distanceToCreeks(x, y, creeks)
+        const p = Phaser.Math.Clamp(1 - d / 320, 0, 1)
+        if (rng.frac() < 0.15 + p * 0.85) break
+      }
 
       const weightGrams = this.rollNuggetWeightGrams(rng)
       const rarity = this.rarityFromWeight(weightGrams)
@@ -370,14 +642,26 @@ class MainScene extends Phaser.Scene {
 
     body.setVelocity(vx * speed, vy * speed)
 
-    // Update detector UI
-    const nearest = this.nearestGoldDistance(this.player.x, this.player.y)
-    const detector = this.detectorValueFromDistance(nearest)
-    this.detectorText.setText(`Detector: ${detector}`)
-    this.signalText.setText(this.signalLabelFromDistance(nearest))
+    // Only run detector distance checks every 200ms (5 times per second)
+    if (this.time.now >= this.nextDetectorUpdateAtMs) {
+      const nearest = this.nearestGoldDistance(this.player.x, this.player.y)
+      const detector = this.detectorValueFromDistance(nearest)
+
+      this.cachedNearest = nearest
+      this.cachedDetector = detector
+      this.cachedSignal = this.signalLabelFromDistance(nearest)
+
+      const maxRange = 700
+      this.cachedCloseness = Phaser.Math.Clamp(1 - nearest / maxRange, 0, 1)
+
+      this.detectorText.setText(`Detector: ${detector}`)
+      this.signalText.setText(this.cachedSignal)
+
+      this.nextDetectorUpdateAtMs = this.time.now + 200
+    }
 
     // Subtle visual pulse when close
-    if (detector >= 75) {
+    if (this.cachedDetector >= 75) {
       const t = this.time.now * 0.014
       const s = 1 + 0.06 * (0.5 + 0.5 * Math.sin(t))
       this.detectorText.setScale(s)
@@ -386,9 +670,8 @@ class MainScene extends Phaser.Scene {
     }
 
     // Beep rate + pitch based on distance to hidden gold
-    if (Number.isFinite(nearest)) {
-      const maxRange = 700
-      const closeness = Phaser.Math.Clamp(1 - nearest / maxRange, 0, 1) // 0..1
+    if (Number.isFinite(this.cachedNearest)) {
+      const closeness = this.cachedCloseness // 0..1
 
       // Faster beeps as you approach
       const intervalMs = Phaser.Math.Linear(900, 120, closeness * closeness)
@@ -399,19 +682,24 @@ class MainScene extends Phaser.Scene {
 
       if (this.time.now >= this.nextBeepAtMs) {
         this.beep(freq, 55)
+        this.lastBeepAtMs = this.time.now
         this.nextBeepAtMs = this.time.now + intervalMs
-
-        // Tiny "thump" on the detector when it beeps and you're close
-        if (detector >= 65) {
-          this.tweens.add({
-            targets: this.detectorText,
-            scale: 1.12,
-            duration: 70,
-            yoyo: true,
-            ease: 'Sine.easeOut'
-          })
-        }
       }
+    }
+
+    // Tiny "thump" without spawning tweens every beep
+    if (this.cachedDetector >= 65) {
+      const dt = this.time.now - this.lastBeepAtMs
+      if (dt >= 0 && dt < 90) {
+        this.detectorText.setScale(Math.max(this.detectorText.scaleX, 1.12))
+      }
+    }
+
+    // FPS counter update (4Hz)
+    if (this.time.now >= this.nextFpsUpdateAtMs) {
+      const fps = this.game.loop.actualFps
+      this.fpsText.setText(`FPS: ${Math.round(fps)}`)
+      this.nextFpsUpdateAtMs = this.time.now + 250
     }
 
     // Dig action
