@@ -1,5 +1,4 @@
 import Phaser from 'phaser'
-import ground001Url from './assets/ground-001.svg?url'
 import characterFrontUrl from './assets/character-front.png?url'
 import bush001Url from './assets/bush-001.png?url'
 import tree001Url from './assets/tree-001.png?url'
@@ -9,6 +8,7 @@ import tree001Url from './assets/tree-001.png?url'
 const BUSH_TEXTURE_KEYS = ['bush_001']
 /** World tree sprite (`tree-001.png`). Bushes use `bush_001` only — different asset and code paths. */
 const TREE_SPRITE_KEY = 'tree_001'
+
 const BUSH_CHROMA_RGB = [
   [255, 222, 145], // #FFDE91
   [245, 212, 135], // #F5D487
@@ -31,7 +31,6 @@ class MainScene extends Phaser.Scene {
   }
 
   preload() {
-    this.load.image('ground_001', ground001Url)
     this.load.image('player_front', characterFrontUrl)
     this.load.image('bush_001', bush001Url)
     this.load.image(TREE_SPRITE_KEY, tree001Url)
@@ -92,7 +91,6 @@ class MainScene extends Phaser.Scene {
     const props = this.generatePropsData(worldWidth, worldHeight)
     const spawnCx = worldWidth * 0.5
     const spawnCy = worldHeight * 0.5
-    // Tall trees are painted into the bake (same as bushes) so they always show; not separate sprites.
     this.ensureNearPlayerTree(props, spawnCx, spawnCy, worldWidth, worldHeight)
     this.buildBakedBackground(worldWidth, worldHeight, props)
 
@@ -125,10 +123,10 @@ class MainScene extends Phaser.Scene {
     this.player.setDisplaySize(dispW, dispH)
     this.player.setVisible(true)
     this.player.setAlpha(1)
-    this.player.setDepth(2)
     this.player.body.setSize(18, 12)
     this.player.body.setOffset((dispW - 18) / 2, dispH - 12 - 3)
     this.player.body.setCollideWorldBounds(true)
+    this.player.setDepth(2)
 
     // Brief movement lock after successful digs (game feel)
     this.movementPausedUntilMs = 0
@@ -143,17 +141,6 @@ class MainScene extends Phaser.Scene {
     this.cameras.main.setRoundPixels(true)
     // Snap so the player is centered on the viewport immediately (lerp alone can lag first frames).
     this.cameras.main.centerOn(this.player.x, this.player.y)
-
-    // Very slow day/night tint over the world (HUD is HTML so it stays crisp and unaffected)
-    this.dayNightOverlay = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0x0b0d12, 0.0)
-    this.dayNightOverlay.setOrigin(0, 0)
-    this.dayNightOverlay.setScrollFactor(0)
-    this.dayNightOverlay.setDepth(5000)
-    this.dayNightOverlay.setBlendMode(Phaser.BlendModes.MULTIPLY)
-    if (typeof this.dayNightOverlay.removeInteractive === 'function') {
-      this.dayNightOverlay.removeInteractive()
-    }
-    this.dayNightStartMs = this.time.now
 
     // HTML HUD overlay (above the canvas)
     // We use regular HTML for crisp text and keep Phaser text only for in-world popups.
@@ -244,9 +231,8 @@ class MainScene extends Phaser.Scene {
     this.recordFlash.setDepth(6000)
     this.recordFlash.setBlendMode(Phaser.BlendModes.SCREEN)
 
-    // One resize listener (restarts were stacking handlers and touching destroyed overlays).
+    // Resize: keep record flash fullscreen (restarts were stacking listeners).
     this._onResizeOverlays = () => {
-      this.dayNightOverlay?.setSize(this.scale.width, this.scale.height)
       this.recordFlash?.setSize(this.scale.width, this.scale.height)
     }
     this.scale.on('resize', this._onResizeOverlays)
@@ -1117,42 +1103,8 @@ class MainScene extends Phaser.Scene {
     ctx.fillStyle = ground
     ctx.fillRect(0, 0, w, h)
 
-    this.drawGroundDetailsOnTile(ctx, x0, y0, w, h)
     this.drawPropsOnTile(ctx, props, x0, y0, w, h)
     return canvas
-  }
-
-  /** Baked 50×50 terrain accents; deterministic per world cell, ≤ one per tile. */
-  drawGroundDetailsOnTile(ctx, x0, y0, w, h) {
-    if (!this.textures.exists('ground_001')) return
-    const img = this.textures.get('ground_001').getSourceImage()
-    const iw = img.naturalWidth || img.width
-    const ih = img.naturalHeight || img.height
-    if (!iw || !ih) return
-
-    const cell = 50
-    const gxStart = Math.floor(x0 / cell) * cell
-    const gyStart = Math.floor(y0 / cell) * cell
-
-    for (let gx = gxStart; gx < x0 + w; gx += cell) {
-      for (let gy = gyStart; gy < y0 + h; gy += cell) {
-        const txw = gx / cell
-        const tyw = gy / cell
-        const cellRng = new Phaser.Math.RandomDataGenerator(['prospector-gdt', this.worldSeed, txw, tyw])
-        if (cellRng.frac() >= 1 / 3) continue
-        const quarter = cellRng.integerInRange(0, 3)
-        const angle = quarter * (Math.PI * 0.5)
-        const lx = gx - x0 + cell * 0.5
-        const ly = gy - y0 + cell * 0.5
-        ctx.save()
-        ctx.globalAlpha = 0.4
-        ctx.translate(lx, ly)
-        ctx.rotate(angle)
-        ctx.drawImage(img, -cell * 0.5, -cell * 0.5, cell, cell)
-        ctx.restore()
-        ctx.globalAlpha = 1
-      }
-    }
   }
 
   generatePropsData(worldWidth, worldHeight) {
@@ -1218,9 +1170,15 @@ class MainScene extends Phaser.Scene {
 
   drawBakedPropImage(ctx, textureKey, wx, wy, x0, y0, w, h, targetW, anchorY = 0.82, smoothing = true) {
     if (!this.textures.exists(textureKey)) return
-    const img = this.textures.get(textureKey).getSourceImage()
-    const iw = img.naturalWidth || img.width
-    const ih = img.naturalHeight || img.height
+    const tex = this.textures.get(textureKey)
+    const img = tex.getSourceImage()
+    let iw = img.naturalWidth || img.width
+    let ih = img.naturalHeight || img.height
+    if (!iw || !ih) {
+      const fr = tex.get()
+      iw = fr.width
+      ih = fr.height
+    }
     if (!iw || !ih) return
     const th = (targetW / iw) * ih
     const dx = wx - x0 - targetW * 0.5
@@ -1242,7 +1200,6 @@ class MainScene extends Phaser.Scene {
     if (this.textures.exists(TREE_SPRITE_KEY)) {
       for (const t of props.trees || []) {
         if (!t || typeof t.x !== 'number' || typeof t.y !== 'number' || typeof t.w !== 'number') continue
-        // anchorY 1 = base at (t.x, t.y), matches Phaser setOrigin(0.5, 1) when trees were sprites
         this.drawBakedPropImage(ctx, TREE_SPRITE_KEY, t.x, t.y, x0, y0, w, h, t.w, 1, true)
       }
     }
@@ -1790,7 +1747,7 @@ class MainScene extends Phaser.Scene {
   }
 
   update() {
-    if (!this.player?.body || !this.keys) return
+    if (!this.player?.body) return
 
     // Enable the Continue button once the linger delay passes
     if (this.encounterOpen && this.encounter?.close) {
@@ -1802,10 +1759,11 @@ class MainScene extends Phaser.Scene {
     let vx = 0
     let vy = 0
 
-    if (this.keys.A?.isDown) vx -= 1
-    if (this.keys.D?.isDown) vx += 1
-    if (this.keys.W?.isDown) vy -= 1
-    if (this.keys.S?.isDown) vy += 1
+    const k = this.keys
+    if (k?.A?.isDown) vx -= 1
+    if (k?.D?.isDown) vx += 1
+    if (k?.W?.isDown) vy -= 1
+    if (k?.S?.isDown) vy += 1
 
     // Normalize diagonal movement so it's not faster
     if (vx !== 0 && vy !== 0) {
@@ -1911,13 +1869,6 @@ class MainScene extends Phaser.Scene {
 
     // Keep detector number solid black (no color flashing)
     if (detEl) detEl.style.color = '#0b0b0b'
-
-    // Very slow day/night tint cycle (subtle)
-    // Period ~ 6 minutes for a full cycle.
-    const cycleMs = 6 * 60 * 1000
-    const phase = ((this.time.now - this.dayNightStartMs) % cycleMs) / cycleMs
-    const night = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2) // 0..1
-    this.dayNightOverlay?.setAlpha(0.02 + night * 0.14)
 
     // FPS counter update (4Hz)
     if (this.time.now >= this.nextFpsUpdateAtMs) {
