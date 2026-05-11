@@ -28,6 +28,7 @@ class MainScene extends Phaser.Scene {
 
     // Hidden gold nodes (player cannot see them until revealed)
     this.goldNodes = this.spawnHiddenGoldNodes(worldWidth, worldHeight, 20)
+    this.foundNuggets = []
 
     // Small square player
     const playerSize = 20
@@ -59,6 +60,16 @@ class MainScene extends Phaser.Scene {
         fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
         fontSize: '13px',
         color: '#9b947f'
+      })
+      .setScrollFactor(0)
+
+    // Leaderboard panel (top 5 by weight)
+    this.leaderboardText = this.add
+      .text(14, 60, 'Top Nuggets\n—', {
+        fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
+        fontSize: '13px',
+        color: '#d9d2b6',
+        lineSpacing: 6
       })
       .setScrollFactor(0)
   }
@@ -103,6 +114,10 @@ class MainScene extends Phaser.Scene {
       const x = rng.realInRange(margin, worldWidth - margin)
       const y = rng.realInRange(margin, worldHeight - margin)
 
+      const weightGrams = this.rollNuggetWeightGrams(rng)
+      const rarity = this.rarityFromWeight(weightGrams)
+      const value = this.valueFromWeight(weightGrams, rarity)
+
       // Create the node game object now, but keep it invisible until found
       const node = this.add.circle(x, y, 8, 0xcaa33a, 1).setVisible(false)
       const ring = this.add.circle(x, y, 14).setStrokeStyle(2, 0xffe08a, 0.85).setVisible(false)
@@ -110,6 +125,9 @@ class MainScene extends Phaser.Scene {
       nodes.push({
         x,
         y,
+        weightGrams,
+        rarity,
+        value,
         revealed: false,
         node,
         ring
@@ -117,6 +135,57 @@ class MainScene extends Phaser.Scene {
     }
 
     return nodes
+  }
+
+  rollNuggetWeightGrams(rng) {
+    // Heavily skewed towards tiny nuggets, with rare heavy outliers.
+    // Most results land under ~1g, sometimes 1-5g, rarely 10g+.
+    const u = rng.frac()
+    const base = -Math.log(1 - u) // exponential(1)
+    const grams = base * 0.55
+
+    // Ultra-rare bonus "lumps"
+    if (rng.frac() < 0.06) return grams + rng.realInRange(1.5, 6) // rare bump
+    if (rng.frac() < 0.015) return grams + rng.realInRange(8, 25) // very rare
+    if (rng.frac() < 0.003) return grams + rng.realInRange(30, 80) // legendary
+
+    return grams
+  }
+
+  rarityFromWeight(weightGrams) {
+    if (weightGrams >= 30) return { name: 'Legendary', color: '#ffe08a', multiplier: 1.6 }
+    if (weightGrams >= 10) return { name: 'Epic', color: '#ffd26a', multiplier: 1.35 }
+    if (weightGrams >= 4) return { name: 'Rare', color: '#f0c14b', multiplier: 1.2 }
+    if (weightGrams >= 1.2) return { name: 'Uncommon', color: '#d9d2b6', multiplier: 1.05 }
+    return { name: 'Common', color: '#b8b19a', multiplier: 1.0 }
+  }
+
+  valueFromWeight(weightGrams, rarity) {
+    // Simple arcade-y value (not real gold pricing)
+    const basePerGram = 12
+    return Math.round(weightGrams * basePerGram * rarity.multiplier)
+  }
+
+  formatGrams(g) {
+    if (g >= 10) return `${g.toFixed(1)}g`
+    if (g >= 1) return `${g.toFixed(2)}g`
+    return `${g.toFixed(3)}g`
+  }
+
+  updateLeaderboardUI() {
+    if (this.foundNuggets.length === 0) {
+      this.leaderboardText.setText('Top Nuggets\n—')
+      return
+    }
+
+    const top = [...this.foundNuggets].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 5)
+
+    const lines = ['Top Nuggets']
+    for (let i = 0; i < top.length; i++) {
+      const n = top[i]
+      lines.push(`${i + 1}. ${this.formatGrams(n.weightGrams)} • ${n.rarity.name}`)
+    }
+    this.leaderboardText.setText(lines.join('\n'))
   }
 
   nearestGoldDistance(x, y) {
@@ -161,12 +230,17 @@ class MainScene extends Phaser.Scene {
       found.node.setVisible(true)
       found.ring.setVisible(true)
 
+      this.foundNuggets.push(found)
+      this.updateLeaderboardUI()
+
       // Nugget popup near the player (screen-space)
+      const label = `${found.rarity.name} nugget\n${this.formatGrams(found.weightGrams)} • $${found.value}`
       const popup = this.add
-        .text(0, 0, 'Nugget found!', {
+        .text(0, 0, label, {
           fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
           fontSize: '18px',
-          color: '#ffe08a'
+          color: found.rarity.color,
+          align: 'center'
         })
         .setScrollFactor(0)
 
