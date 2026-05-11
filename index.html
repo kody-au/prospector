@@ -8,23 +8,74 @@
     <style>
       html,
       body {
+        width: 100%;
         height: 100%;
         margin: 0;
-        background: #1f2418;
+        overflow: hidden;
+        background: #FFDE91;
       }
 
+      /* Phaser parent: exact viewport — game size tracks this 1:1 (no FIT scaling) */
       #app {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        width: 100%;
         height: 100%;
+        min-height: 100vh;
+        min-height: 100dvh;
+        overflow: hidden;
       }
 
-      /* HUD overlay above the Phaser canvas */
+      :root {
+        --ink: #0b0b0b;
+        --muted: #0b0b0b;
+        --bg: #FFDE91;
+        --brass: #caa33a;
+        --brass-soft: rgba(202, 163, 58, 0.35);
+        --panel: rgba(15, 17, 12, 0.38);
+        --panel-border: rgba(217, 210, 182, 0.14);
+      }
+
+      /* HUD overlay above the Phaser canvas (z-index avoids GPU/stacking where canvas steals clicks) */
       #hud {
         position: fixed;
         inset: 0;
+        z-index: 1000;
         pointer-events: none;
-        font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-        color: #d9d2b6;
-        text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+        font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        color: var(--ink);
+        text-shadow: none;
+      }
+
+      /* Stylized title overlay */
+      #title {
+        position: fixed;
+        left: 50%;
+        top: 12px;
+        z-index: 1001;
+        transform: translateX(-50%);
+        display: grid;
+        gap: 2px;
+        text-align: center;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      #title .name {
+        font-family: ui-serif, Georgia, "Times New Roman", Times, serif;
+        letter-spacing: 0.26em;
+        text-transform: uppercase;
+        font-size: 14px;
+        color: var(--ink);
+        opacity: 0.92;
+      }
+
+      #title .tag {
+        font-size: 11px;
+        color: var(--muted);
+        letter-spacing: 0.08em;
+        opacity: 0.85;
       }
 
       #hud .panel {
@@ -32,37 +83,525 @@
         left: 14px;
         top: 12px;
         display: grid;
-        gap: 6px;
+        gap: 8px;
         font-size: 13px;
-        line-height: 1.2;
+        line-height: 1.25;
+        padding: 0;
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        backdrop-filter: none;
       }
 
+      #hud .bag {
+        pointer-events: auto;
+        justify-self: start;
+        margin-top: 2px;
+        border: 1px solid rgba(217, 210, 182, 0.14);
+        background: rgba(0, 0, 0, 0.12);
+        color: var(--ink);
+        border-radius: 10px;
+        padding: 7px 10px;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      #hud .bag:active {
+        transform: translateY(1px);
+      }
+
+      #hud .legendary {
+        pointer-events: auto;
+        justify-self: start;
+        border: 1px solid rgba(217, 210, 182, 0.14);
+        background: rgba(0, 0, 0, 0.06);
+        color: var(--ink);
+        border-radius: 10px;
+        padding: 7px 10px;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      #hud .legendary:active {
+        transform: translateY(1px);
+      }
+
+      /* Make the detector feel like an old prospecting instrument */
       #hud .detector {
-        font-size: 16px;
-        color: #d9d2b6;
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: baseline;
+        gap: 10px;
+        padding: 0;
+        border-radius: 0;
+        border: none;
+        box-shadow: none;
+        background: transparent;
+      }
+
+      #hud .detector .label {
+        color: var(--ink);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        font-size: 11px;
+      }
+
+      #hud .detector .value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 18px;
+        letter-spacing: 0.04em;
+        color: var(--ink);
       }
 
       #hud .signal {
-        color: #9b947f;
+        color: var(--ink);
+        letter-spacing: 0.03em;
+      }
+
+      #hud .gold-left {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: baseline;
+        gap: 10px;
+        padding: 0;
+      }
+
+      #hud .gold-left .label {
+        color: var(--ink);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        font-size: 11px;
+      }
+
+      #hud .gold-left .value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 16px;
+        letter-spacing: 0.04em;
+        color: var(--ink);
       }
 
       #hud .help {
-        color: #9b947f;
+        color: var(--ink);
       }
 
       #hud .leaderboard {
-        margin-top: 8px;
+        margin-top: 6px;
         white-space: pre;
-        color: #d9d2b6;
+        color: var(--ink);
+        opacity: 0.95;
       }
 
       #hud .fps {
         position: absolute;
         right: 12px;
         top: 12px;
-        color: #9b947f;
+        color: var(--ink);
         font-size: 13px;
       }
+
+      #hud .seed-btn {
+        position: fixed;
+        left: 14px;
+        bottom: 14px;
+        z-index: 2;
+        pointer-events: auto;
+        border: 1px solid rgba(217, 210, 182, 0.22);
+        background: rgba(0, 0, 0, 0.1);
+        color: var(--ink);
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-size: 12px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        cursor: pointer;
+        font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      }
+
+      #hud .seed-btn:active {
+        transform: translateY(1px);
+      }
+
+      #hud .accent {
+        color: var(--ink);
+        text-shadow: none;
+      }
+
+      /* Nugget discovery "encounter" overlay (Pokémon-inspired) */
+      #encounter {
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        display: none;
+        place-items: center;
+        pointer-events: auto; /* allows button click */
+      }
+
+      #encounter[aria-hidden="false"] {
+        display: grid;
+      }
+
+      #encounter .backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.25);
+        backdrop-filter: none;
+      }
+
+      #encounter .card {
+        position: relative;
+        width: min(520px, calc(100vw - 32px));
+        border-radius: 0;
+        border: 2px solid rgba(0, 0, 0, 0.22);
+        background: #e7d1a4; /* match Bag / archive paper */
+        box-shadow: none;
+        padding: 14px 14px 12px;
+        color: #0b0b0b;
+        pointer-events: auto;
+      }
+
+      #encounter .toprow {
+        display: grid;
+        grid-template-columns: 160px 1fr;
+        gap: 14px;
+        align-items: center;
+      }
+
+      #encounter .art {
+        width: 160px;
+        height: 160px;
+        border-radius: 0;
+        border: 1px solid rgba(0, 0, 0, 0.18);
+        background: transparent;
+        display: grid;
+        place-items: center;
+      }
+
+      #encounter canvas {
+        width: 132px;
+        height: 132px;
+      }
+
+      #encounter .name {
+        font-family: ui-serif, Georgia, "Times New Roman", Times, serif;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        font-size: 16px;
+        margin-bottom: 6px;
+      }
+
+      #encounter .meta {
+        display: grid;
+        gap: 6px;
+        color: #0b0b0b;
+        font-size: 13px;
+        line-height: 1.25;
+      }
+
+      #encounter .meta b {
+        color: var(--ink);
+        font-weight: 600;
+      }
+
+      #encounter .rarity {
+        color: #0b0b0b;
+      }
+
+      #encounter .footer {
+        margin-top: 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 12px;
+        color: #0b0b0b;
+        font-size: 12px;
+      }
+
+      #encounter .close {
+        pointer-events: auto;
+        border: 1px solid rgba(0, 0, 0, 0.22);
+        background: transparent;
+        color: #0b0b0b;
+        border-radius: 0;
+        padding: 8px 10px;
+        font-size: 12px;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+
+      #encounter .close[disabled] {
+        opacity: 0.45;
+      }
+
+      #encounter .close:active {
+        transform: translateY(1px);
+      }
+
+      /* Bag / journal overlay */
+      #bag {
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        display: none;
+        place-items: center;
+        pointer-events: auto;
+      }
+
+      #bag[aria-hidden="false"] {
+        display: grid;
+      }
+
+      #bag .backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.25);
+        backdrop-filter: none;
+        opacity: 0;
+        transition: opacity 180ms ease;
+      }
+
+      #bag[aria-hidden="false"] .backdrop {
+        opacity: 1;
+      }
+
+      #bag .card {
+        position: relative;
+        width: min(780px, calc(100vw - 32px));
+        max-height: min(640px, calc(100vh - 40px));
+        overflow: auto;
+        border-radius: 0;
+        border: 1px solid rgba(0, 0, 0, 0.22);
+        background: #e7d1a4; /* beige paper */
+        box-shadow: none;
+        padding: 14px;
+        transform: translateY(6px);
+        opacity: 0;
+        transition: transform 180ms ease, opacity 180ms ease;
+      }
+
+      #bag[aria-hidden="false"] .card {
+        transform: translateY(0);
+        opacity: 1;
+      }
+
+      #bag .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 12px;
+        margin-bottom: 10px;
+      }
+
+      #bag .header .title {
+        font-family: ui-serif, Georgia, "Times New Roman", Times, serif;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        font-size: 14px;
+        color: #0b0b0b;
+        opacity: 0.95;
+      }
+
+      #bag .header .total {
+        font-size: 13px;
+        color: #0b0b0b;
+      }
+
+      #bag .section {
+        margin-top: 10px;
+        border-top: 1px solid rgba(217, 210, 182, 0.10);
+        padding-top: 10px;
+      }
+
+      #bag .section h3 {
+        margin: 0 0 8px;
+        font-size: 12px;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        color: #0b0b0b;
+        font-weight: 600;
+      }
+
+      #bag .grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      @media (max-width: 680px) {
+        #bag .grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      #bag .row {
+        display: grid;
+        grid-template-columns: 42px 1fr;
+        gap: 10px;
+        align-items: center;
+        padding: 8px 10px;
+        border-radius: 0;
+        border: 1px solid rgba(0, 0, 0, 0.18);
+        background: transparent;
+      }
+
+      #bag .icon {
+        width: 42px;
+        height: 42px;
+        border-radius: 0;
+        border: 1px solid rgba(0, 0, 0, 0.18);
+        background: transparent;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+      }
+
+      #bag .icon img {
+        width: 42px;
+        height: 42px;
+        display: block;
+      }
+
+      #bag .name {
+        font-size: 13px;
+        color: #0b0b0b;
+        margin-bottom: 2px;
+      }
+
+      #bag .sub {
+        font-size: 12px;
+        color: #0b0b0b;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+
+      #bag .close {
+        pointer-events: auto;
+        border: 1px solid rgba(0, 0, 0, 0.22);
+        background: transparent;
+        color: #0b0b0b;
+        border-radius: 0;
+        padding: 8px 10px;
+        font-size: 12px;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+
+      /* Legendary Finds archive (old record board / museum sheet) */
+      #legendary-panel {
+        position: fixed;
+        inset: 0;
+        z-index: 2000;
+        display: none;
+        place-items: center;
+        pointer-events: auto;
+      }
+
+      #legendary-panel[aria-hidden="false"] {
+        display: grid;
+      }
+
+      #legendary-panel .backdrop {
+        position: absolute;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.25);
+      }
+
+      #legendary-panel .card {
+        position: relative;
+        width: min(860px, calc(100vw - 32px));
+        max-height: min(680px, calc(100vh - 40px));
+        overflow: auto;
+        border-radius: 0;
+        border: 2px solid rgba(0, 0, 0, 0.22);
+        background: #e7d1a4;
+        box-shadow: none;
+        padding: 16px;
+        transform: translateY(6px);
+        opacity: 0;
+        transition: transform 180ms ease, opacity 180ms ease;
+        color: #0b0b0b;
+      }
+
+      #legendary-panel[aria-hidden="false"] .card {
+        transform: translateY(0);
+        opacity: 1;
+      }
+
+      #legendary-panel .header {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 12px;
+        border-bottom: 1px solid rgba(0, 0, 0, 0.18);
+        padding-bottom: 10px;
+        margin-bottom: 10px;
+      }
+
+      #legendary-panel .header .title {
+        font-family: ui-serif, Georgia, "Times New Roman", Times, serif;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        font-size: 14px;
+      }
+
+      #legendary-panel .header .hint {
+        font-size: 12px;
+      }
+
+      #legendary-panel table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+      }
+
+      #legendary-panel th,
+      #legendary-panel td {
+        padding: 8px 8px;
+        border-bottom: 1px solid rgba(0, 0, 0, 0.14);
+        vertical-align: top;
+      }
+
+      #legendary-panel th {
+        font-size: 11px;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        text-align: left;
+      }
+
+      #legendary-panel .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+
+      #legendary-panel .close {
+        pointer-events: auto;
+        border: 1px solid rgba(0, 0, 0, 0.22);
+        background: transparent;
+        color: #0b0b0b;
+        border-radius: 0;
+        padding: 8px 10px;
+        font-size: 12px;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+      }
+
+      /* Encounter special styling when it's a historic record */
+      #encounter.historic .card {
+        border-color: rgba(0, 0, 0, 0.55);
+        box-shadow: none;
+      }
+
+      /* Rare drama */
+      #encounter.rare .card {
+        border-color: rgba(0, 0, 0, 0.55);
+      }
+
+      #encounter.legendary .card {
+        border-color: rgba(0, 0, 0, 0.75);
+      }
+
+      /* (Removed glow animation to match paper UI palette) */
 
       /* Keep canvas pixels crisp when browser scales it */
       canvas {
@@ -73,15 +612,104 @@
   </head>
   <body>
     <div id="app"></div>
+    <div id="title" aria-hidden="true">
+      <div class="name">PROSPECTOR</div>
+      <div class="tag">grid by grid • trust the signal</div>
+    </div>
     <div id="hud" aria-hidden="true">
       <div class="panel">
-        <div class="detector">Detector: <span id="hud-detector">0</span></div>
+        <div class="detector">
+          <div class="label">Detector</div>
+          <div class="value accent" id="hud-detector">0</div>
+        </div>
         <div class="signal" id="hud-signal">Signal weak</div>
+        <div class="gold-left">
+          <span class="label">Gold on map (g)</span>
+          <span class="value accent" id="hud-gold-left">0g</span>
+        </div>
         <div class="help" id="hud-help">WASD move • Space dig</div>
+        <button class="bag" id="hud-bag" type="button">Bag</button>
+        <button class="legendary" id="hud-legendary" type="button">Legendary Finds</button>
         <div class="leaderboard" id="hud-leaderboard">Top Nuggets
 —</div>
       </div>
       <div class="fps" id="hud-fps">FPS: --</div>
+      <button class="seed-btn" id="hud-seed" type="button">New seed</button>
+    </div>
+
+    <div id="encounter" class="" aria-hidden="true">
+      <div class="backdrop"></div>
+      <div class="card" role="dialog" aria-label="Nugget found">
+        <div class="toprow">
+          <div class="art">
+            <canvas id="encounter-canvas" width="132" height="132"></canvas>
+          </div>
+          <div>
+            <div class="name" id="encounter-name">Nugget</div>
+            <div class="meta">
+              <div>Weight: <b id="encounter-weight">0g</b></div>
+              <div>Rarity: <b class="rarity" id="encounter-rarity">Common</b></div>
+              <div>Value: <b id="encounter-value">$0</b></div>
+            </div>
+          </div>
+        </div>
+        <div class="footer">
+          <div>Press <span class="accent">Enter</span> to continue</div>
+          <button class="close" id="encounter-close" type="button">Continue</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="bag" aria-hidden="true">
+      <div class="backdrop"></div>
+      <div class="card" role="dialog" aria-label="Prospecting bag">
+        <div class="header">
+          <div class="title">Prospecting Bag</div>
+          <div class="total">Total gold today: <span class="accent" id="bag-total">$0</span></div>
+        </div>
+
+        <div class="section">
+          <h3>Gold</h3>
+          <div class="grid" id="bag-gold"></div>
+        </div>
+
+        <div class="section">
+          <h3>Junk</h3>
+          <div class="grid" id="bag-junk"></div>
+        </div>
+
+        <div class="footer">
+          <div>Press <span class="accent">B</span> or <span class="accent">Esc</span> to close</div>
+          <button class="close" id="bag-close" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="legendary-panel" aria-hidden="true">
+      <div class="backdrop"></div>
+      <div class="card" role="dialog" aria-label="Legendary Finds">
+        <div class="header">
+          <div class="title">Legendary Finds</div>
+          <div class="hint">Local archive • sorted by weight</div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Name</th>
+              <th class="mono">Weight</th>
+              <th>Rarity</th>
+              <th class="mono">Value</th>
+              <th class="mono">Date</th>
+            </tr>
+          </thead>
+          <tbody id="legendary-rows"></tbody>
+        </table>
+        <div class="footer">
+          <div>Press <span class="accent">L</span> or <span class="accent">Esc</span> to close</div>
+          <button class="close" id="legendary-close" type="button">Close</button>
+        </div>
+      </div>
     </div>
     <script type="module" src="/src/main.js"></script>
   </body>

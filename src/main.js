@@ -1,11 +1,85 @@
 import Phaser from 'phaser'
+import ground001Url from './assets/ground-001.svg?url'
+import characterFrontUrl from './assets/character-front.png?url'
+import bush001Url from './assets/bush-001.png?url'
+import tree001Url from './assets/tree-001.png?url'
+
+// Bush PNG may ship with a flat sand square — key these RGBs to transparent.
+// Tall trees use TREE_SPRITE_KEY only — never add it to BUSH_TEXTURE_KEYS (foliage/bark can chroma away).
+const BUSH_TEXTURE_KEYS = ['bush_001']
+/** World tree sprite (`tree-001.png`). Bushes use `bush_001` only — different asset and code paths. */
+const TREE_SPRITE_KEY = 'tree_001'
+const BUSH_CHROMA_RGB = [
+  [255, 222, 145], // #FFDE91
+  [245, 212, 135], // #F5D487
+  [252, 228, 156],
+  [247, 227, 156],
+  [255, 222, 160]
+]
 
 // Remove all default margins so the canvas can fill nicely.
 document.body.style.margin = '0'
-document.body.style.background = '#1f2418' // dark earthy fallback behind the canvas
+document.body.style.background = '#FFDE91' // ground (matches baked sand)
 
 class MainScene extends Phaser.Scene {
+  init(data) {
+    if (data && typeof data.worldSeed === 'string' && data.worldSeed.length > 0) {
+      this.worldSeed = data.worldSeed
+    } else {
+      this.worldSeed = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
+    }
+  }
+
+  preload() {
+    this.load.image('ground_001', ground001Url)
+    this.load.image('player_front', characterFrontUrl)
+    this.load.image('bush_001', bush001Url)
+    this.load.image(TREE_SPRITE_KEY, tree001Url)
+  }
+
+  stripFlatBackgroundFromPropTextures(keys, rgbKeys, rgbDistanceThreshold) {
+    for (const key of keys) {
+      if (!this.textures.exists(key)) continue
+      const img = this.textures.get(key).getSourceImage()
+      const iw = img.naturalWidth || img.width
+      const ih = img.naturalHeight || img.height
+      if (!iw || !ih) continue
+
+      const canvas = document.createElement('canvas')
+      canvas.width = iw
+      canvas.height = ih
+      const ctx = canvas.getContext('2d', { willReadFrequently: true })
+      ctx.drawImage(img, 0, 0)
+      const imageData = ctx.getImageData(0, 0, iw, ih)
+      const d = imageData.data
+      const thr = rgbDistanceThreshold
+
+      for (let i = 0; i < d.length; i += 4) {
+        const r = d[i]
+        const g = d[i + 1]
+        const b = d[i + 2]
+        for (let k = 0; k < rgbKeys.length; k++) {
+          const [kr, kg, kb] = rgbKeys[k]
+          const dist = Math.hypot(r - kr, g - kg, b - kb)
+          if (dist < thr) {
+            d[i] = 0
+            d[i + 1] = 0
+            d[i + 2] = 0
+            d[i + 3] = 0
+            break
+          }
+        }
+      }
+
+      ctx.putImageData(imageData, 0, 0)
+      this.textures.remove(key)
+      this.textures.addCanvas(key, canvas)
+    }
+  }
+
   create() {
+    this.stripFlatBackgroundFromPropTextures(BUSH_TEXTURE_KEYS, BUSH_CHROMA_RGB, 48)
+
     // Large world size (in pixels)
     const worldWidth = 9000
     const worldHeight = 7000
@@ -14,28 +88,46 @@ class MainScene extends Phaser.Scene {
     this.physics.world.setBounds(0, 0, worldWidth, worldHeight)
     this.cameras.main.setBounds(0, 0, worldWidth, worldHeight)
 
-    // Biggest performance issue (before this refactor):
-    // We were drawing tens of thousands of shapes using Phaser Graphics (terrain speckles, props, creek lines).
-    // Graphics keeps all those primitives and re-renders them every frame, which tanks FPS.
-    // Fix: bake the whole terrain/decor into a small grid of static background images (tile textures).
+    // Bake terrain + props into a coarse grid of static textures (fast at runtime).
+    const props = this.generatePropsData(worldWidth, worldHeight)
+    const spawnCx = worldWidth * 0.5
+    const spawnCy = worldHeight * 0.5
+    // Tall trees are painted into the bake (same as bushes) so they always show; not separate sprites.
+    this.ensureNearPlayerTree(props, spawnCx, spawnCy, worldWidth, worldHeight)
+    this.buildBakedBackground(worldWidth, worldHeight, props)
 
-    // Dry creeks (gold tends to be near these)
-    this.creeks = this.generateCreeks(worldWidth, worldHeight, 4)
+    // Excavation (tile-based digging) — must exist before spawning targets (depth rolls use maxDepth).
+    // Each Space press deepens the current tile by 1 layer.
+    this.dig = {
+      tileSize: 50,
+      maxDepth: 10,
+      depthScalePx: 70, // vertical "distance" per depth layer for detector
+      depthByTile: new Map(), // key "tx,ty" -> depth int
+      holes: new Map() // key "tx,ty" -> Image
+    }
+    this.createHoleTextures()
+    this.createDigParticles()
 
-    // Pre-generate prop placements once (we'll draw them into the baked background)
-    const props = this.generatePropsData(worldWidth, worldHeight, this.creeks)
+    // Hidden targets (gold + junk). Detector will lead to either.
+    this.targets = this.spawnHiddenTargets(worldWidth, worldHeight, {
+      gold: 27,
+      junk: 24
+    })
+    this.foundGold = []
+    this.foundJunk = []
 
-    // Bake the entire world background into tile textures (few images, very cheap to render)
-    this.buildBakedBackground(worldWidth, worldHeight, this.creeks, props)
-
-    // Hidden gold nodes (player cannot see them until revealed)
-    this.goldNodes = this.spawnHiddenGoldNodes(worldWidth, worldHeight, 20, this.creeks)
-    this.foundNuggets = []
-
-    // Small square player
-    const playerSize = 20
-    this.player = this.add.rectangle(200, 200, playerSize, playerSize, 0xd9d2b6)
-    this.physics.add.existing(this.player)
+    // Player sprite (compact hitbox under feet; movement unchanged)
+    const dispW = 36
+    const dispH = 44
+    const spawnX = worldWidth * 0.5
+    const spawnY = worldHeight * 0.5
+    this.player = this.physics.add.image(spawnX, spawnY, 'player_front')
+    this.player.setDisplaySize(dispW, dispH)
+    this.player.setVisible(true)
+    this.player.setAlpha(1)
+    this.player.setDepth(2)
+    this.player.body.setSize(18, 12)
+    this.player.body.setOffset((dispW - 18) / 2, dispH - 12 - 3)
     this.player.body.setCollideWorldBounds(true)
 
     // Brief movement lock after successful digs (game feel)
@@ -45,21 +137,122 @@ class MainScene extends Phaser.Scene {
     this.keys = this.input.keyboard.addKeys('W,A,S,D')
     this.digKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE)
 
-    // Smooth camera follow
+    // Smooth camera follow (zoom 1:1 — world pixels match screen pixels)
     this.cameras.main.startFollow(this.player, true, 0.12, 0.12)
+    this.cameras.main.setZoom(1)
+    this.cameras.main.setRoundPixels(true)
+    // Snap so the player is centered on the viewport immediately (lerp alone can lag first frames).
+    this.cameras.main.centerOn(this.player.x, this.player.y)
 
-    // Optional: zoom out a touch so movement feels nicer
-    this.cameras.main.setZoom(0.92)
+    // Very slow day/night tint over the world (HUD is HTML so it stays crisp and unaffected)
+    this.dayNightOverlay = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0x0b0d12, 0.0)
+    this.dayNightOverlay.setOrigin(0, 0)
+    this.dayNightOverlay.setScrollFactor(0)
+    this.dayNightOverlay.setDepth(5000)
+    this.dayNightOverlay.setBlendMode(Phaser.BlendModes.MULTIPLY)
+    if (typeof this.dayNightOverlay.removeInteractive === 'function') {
+      this.dayNightOverlay.removeInteractive()
+    }
+    this.dayNightStartMs = this.time.now
 
     // HTML HUD overlay (above the canvas)
     // We use regular HTML for crisp text and keep Phaser text only for in-world popups.
     this.hud = {
       detector: document.getElementById('hud-detector'),
       signal: document.getElementById('hud-signal'),
+      goldLeft: document.getElementById('hud-gold-left'),
       help: document.getElementById('hud-help'),
       leaderboard: document.getElementById('hud-leaderboard'),
-      fps: document.getElementById('hud-fps')
+      fps: document.getElementById('hud-fps'),
+      bagBtn: document.getElementById('hud-bag'),
+      legendaryBtn: document.getElementById('hud-legendary')
     }
+
+    // Nugget encounter overlay (Pokémon-inspired)
+    this.encounter = {
+      root: document.getElementById('encounter'),
+      canvas: document.getElementById('encounter-canvas'),
+      name: document.getElementById('encounter-name'),
+      weight: document.getElementById('encounter-weight'),
+      rarity: document.getElementById('encounter-rarity'),
+      value: document.getElementById('encounter-value'),
+      close: document.getElementById('encounter-close')
+    }
+    this.encounterOpen = false
+    if (this.encounter.close) {
+      this.encounter.close.addEventListener('click', () => this.closeEncounter())
+    }
+    // Click backdrop to continue (once allowed)
+    if (this.encounter.root) {
+      this.encounter.root.addEventListener('mousedown', (e) => {
+        if (!this.encounterOpen) return
+        if (!this.canDismissEncounter()) return
+        const t = e.target
+        if (t && t.classList && t.classList.contains('backdrop')) this.closeEncounter()
+      })
+    }
+
+    // Bag / journal overlay
+    this.bag = {
+      root: document.getElementById('bag'),
+      gold: document.getElementById('bag-gold'),
+      junk: document.getElementById('bag-junk'),
+      total: document.getElementById('bag-total'),
+      close: document.getElementById('bag-close')
+    }
+    this.bagOpen = false
+    if (this.hud.bagBtn) {
+      this.hud.bagBtn.addEventListener('click', () => this.toggleBag())
+    }
+    if (this.bag.close) {
+      this.bag.close.addEventListener('click', () => this.closeBag())
+    }
+
+    // Legendary Finds archive (local persistent leaderboard)
+    this.legendary = {
+      root: document.getElementById('legendary-panel'),
+      rows: document.getElementById('legendary-rows'),
+      close: document.getElementById('legendary-close')
+    }
+    this.legendaryOpen = false
+    this.legendaryBoard = this.loadLegendaryBoard()
+    this.renderLegendaryBoard()
+
+    if (this.hud.legendaryBtn) {
+      this.hud.legendaryBtn.addEventListener('click', () => this.toggleLegendaryPanel())
+    }
+    if (this.legendary.close) {
+      this.legendary.close.addEventListener('click', () => this.closeLegendaryPanel())
+    }
+
+    const seedBtn = document.getElementById('hud-seed')
+    if (seedBtn) {
+      this._onSeedClick = () => {
+        if (this.encounterOpen) this.closeEncounter()
+        if (this.bagOpen) this.closeBag()
+        if (this.legendaryOpen) this.closeLegendaryPanel()
+        this.scene.restart({ worldSeed: `${Date.now()}-${Math.random().toString(36).slice(2, 11)}` })
+      }
+      seedBtn.addEventListener('click', this._onSeedClick)
+      this.events.once('shutdown', () => seedBtn.removeEventListener('click', this._onSeedClick))
+    }
+
+    // Screen effect for historic finds (created once, reused)
+    this.recordFlash = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0xffffff, 0)
+    this.recordFlash.setOrigin(0, 0)
+    this.recordFlash.setScrollFactor(0)
+    this.recordFlash.setDepth(6000)
+    this.recordFlash.setBlendMode(Phaser.BlendModes.SCREEN)
+
+    // One resize listener (restarts were stacking handlers and touching destroyed overlays).
+    this._onResizeOverlays = () => {
+      this.dayNightOverlay?.setSize(this.scale.width, this.scale.height)
+      this.recordFlash?.setSize(this.scale.width, this.scale.height)
+    }
+    this.scale.on('resize', this._onResizeOverlays)
+    this.events.once('shutdown', () => {
+      this.scale.off('resize', this._onResizeOverlays)
+    })
 
     // Simple procedural beep (no external audio files)
     this.nextBeepAtMs = 0
@@ -68,11 +261,17 @@ class MainScene extends Phaser.Scene {
     this.audioEnabled = false
     this.armAudioOnFirstGesture()
 
-    // Detector calculations can be expensive; cache and update at 5Hz (every 200ms).
+    // Detector calculations can be expensive; cache and refresh (faster when hot).
     this.cachedNearest = Infinity
+    this.cachedEffectiveDist = Infinity
     this.cachedDetector = 0
     this.cachedSignal = 'No signal'
     this.cachedCloseness = 0
+    this.cachedBuriedMass = 0
+    this.cachedDepthRemaining = 0
+    this.cachedSameTileAsNearest = false
+    this.cachedDetectorLocked = false
+    this.detectorBeepPhase = 0
     this.nextDetectorUpdateAtMs = 0
 
     // FPS counter update timing (HTML)
@@ -84,11 +283,605 @@ class MainScene extends Phaser.Scene {
     this.hudSet('help', 'WASD move • Space dig')
     this.hudSet('leaderboard', 'Top Nuggets\n—')
     this.hudSet('fps', 'FPS: --')
+    this.refreshGoldLeftHud()
+
+    // Cache keys (avoid creating them in update)
+    this.keyB = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.B)
+    this.keyL = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.L)
+    this.keyEsc = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC)
+    this.keyEnter = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ENTER)
+
+    // Next frame: layout + scale can settle (avoids wrong camera on first paint).
+    this.time.delayedCall(0, () => {
+      this.scale.refresh()
+      if (this.player && this.cameras?.main) {
+        this.cameras.main.centerOn(this.player.x, this.player.y)
+      }
+    })
+  }
+
+  tileKey(tx, ty) {
+    return `${tx},${ty}`
+  }
+
+  getTileAt(x, y) {
+    const ts = this.dig.tileSize
+    return { tx: Math.floor(x / ts), ty: Math.floor(y / ts) }
+  }
+
+  getDepthAtTile(tx, ty) {
+    return this.dig.depthByTile.get(this.tileKey(tx, ty)) || 0
+  }
+
+  setDepthAtTile(tx, ty, depth) {
+    const key = this.tileKey(tx, ty)
+    this.dig.depthByTile.set(key, depth)
+
+    // Visual hole (single sprite per tile, swapping textures as depth increases)
+    const ts = this.dig.tileSize
+    const cx = tx * ts + ts / 2
+    const cy = ty * ts + ts / 2
+    const texKey = `hole_${Math.min(depth, this.dig.maxDepth)}`
+
+    let hole = this.dig.holes.get(key)
+    if (!hole) {
+      hole = this.add.image(cx, cy, texKey)
+      this.dig.holes.set(key, hole)
+    } else {
+      hole.setTexture(texKey)
+    }
+    hole.setDepth(-900) // above baked background, below player / UI world
+  }
+
+  createHoleTextures() {
+    // Crater sprites sized to excavation tile (50px); symmetric pit read.
+    const max = this.dig.maxDepth
+    for (let d = 1; d <= max; d++) {
+      const hk = `hole_${d}`
+      if (this.textures.exists(hk)) this.textures.remove(hk)
+    }
+    for (let d = 1; d <= max; d++) {
+      const size = this.dig.tileSize
+      const canvas = document.createElement('canvas')
+      canvas.width = size
+      canvas.height = size
+      const ctx = canvas.getContext('2d')
+
+      const cx = size / 2
+      const cy = size / 2
+      const r = 14 + d * 0.92
+      const inner = r * 0.58
+      const tilt = 0.08
+
+      ctx.globalAlpha = 1
+      const rimGrad = ctx.createRadialGradient(cx, cy - 3, inner * 0.1, cx, cy, r * 1.05)
+      rimGrad.addColorStop(0, 'rgba(255, 236, 200, 0.32)')
+      rimGrad.addColorStop(0.52, 'rgba(190, 170, 130, 0.16)')
+      rimGrad.addColorStop(1, 'rgba(95, 84, 62, 0.24)')
+      ctx.fillStyle = rimGrad
+      ctx.beginPath()
+      ctx.ellipse(cx, cy, r * 1.04, r * 0.9, tilt, 0, Math.PI * 2)
+      ctx.fill()
+
+      const darkness = Math.min(0.68, 0.2 + d * 0.042)
+      const bedGrad = ctx.createRadialGradient(cx, cy - 2, inner * 0.06, cx, cy, inner * 1.1)
+      bedGrad.addColorStop(0, `rgba(48, 46, 38, ${darkness * 0.48})`)
+      bedGrad.addColorStop(0.58, `rgba(18, 20, 16, ${darkness})`)
+      bedGrad.addColorStop(1, `rgba(10, 11, 9, ${Math.min(0.9, darkness + 0.1)})`)
+      ctx.fillStyle = bedGrad
+      ctx.beginPath()
+      ctx.ellipse(cx, cy + 0.5, inner * 1.1, inner * 0.86, tilt, 0, Math.PI * 2)
+      ctx.fill()
+
+      ctx.globalAlpha = 0.35 + d * 0.04
+      ctx.fillStyle = '#4a4336'
+      ctx.beginPath()
+      ctx.ellipse(cx, cy + 2, inner * 0.52, inner * 0.32, tilt, 0, Math.PI * 2)
+      ctx.fill()
+
+      ctx.globalAlpha = 0.12 + d * 0.012
+      ctx.fillStyle = '#c4b090'
+      ctx.beginPath()
+      ctx.ellipse(cx - 3, cy - 4, inner * 0.38, inner * 0.2, tilt, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.globalAlpha = 1
+
+      const key = `hole_${d}`
+      this.textures.addCanvas(key, canvas)
+    }
+  }
+
+  createDigParticles() {
+    // Tiny one-shot dirt particles, only on dig (not continuous).
+    if (!this.textures.exists('dirt')) {
+      const g = this.add.graphics()
+      g.fillStyle(0x6b6046, 1)
+      g.fillCircle(2, 2, 1.7)
+      g.generateTexture('dirt', 4, 4)
+      g.destroy()
+    }
+
+    this.dirtParticles = this.add.particles(0, 0, 'dirt', {
+      speed: { min: 25, max: 70 },
+      angle: { min: 200, max: 340 },
+      lifespan: { min: 220, max: 520 },
+      quantity: 0,
+      scale: { start: 0.9, end: 0.0 },
+      alpha: { start: 0.55, end: 0.0 }
+    })
+    this.dirtParticles.setDepth(2000)
   }
 
   hudSet(key, value) {
     const el = this.hud?.[key]
     if (el) el.textContent = value
+  }
+
+  refreshGoldLeftHud() {
+    let sum = 0
+    if (this.targets) {
+      for (const t of this.targets) {
+        if (t.type === 'gold' && !t.revealed) sum += t.weightGrams || 0
+      }
+    }
+    const label = sum <= 0 ? '0g' : this.formatGrams(sum)
+    this.hudSet('goldLeft', label)
+  }
+
+  toggleBag() {
+    if (this.bagOpen) this.closeBag()
+    else this.openBag()
+  }
+
+  openBag() {
+    if (!this.bag?.root) return
+    this.bagOpen = true
+    this.movementPausedUntilMs = Number.POSITIVE_INFINITY
+    this.renderBag()
+    this.bag.root.setAttribute('aria-hidden', 'false')
+  }
+
+  closeBag() {
+    if (!this.bag?.root) return
+    if (!this.bagOpen) return
+    this.bagOpen = false
+    this.bag.root.setAttribute('aria-hidden', 'true')
+    this.movementPausedUntilMs = this.time.now + 120
+  }
+
+  renderBag() {
+    if (!this.bag) return
+
+    // Gold: biggest first
+    const gold = [...this.foundGold].sort((a, b) => b.weightGrams - a.weightGrams)
+    const junk = [...this.foundJunk]
+
+    const totalGoldValue = gold.reduce((sum, g) => sum + (g.value || 0), 0)
+    if (this.bag.total) this.bag.total.textContent = `$${totalGoldValue}`
+
+    const rowHtml = (item) => {
+      const icon = item.iconDataUrl ? `<img src="${item.iconDataUrl}" alt="" />` : ''
+      const safeName = this.escapeHtml(item.displayName || item.name || 'Find')
+      const safeRarity = this.escapeHtml(item.rarity?.name || 'Common')
+      const safeWeight = this.escapeHtml(this.formatGrams(item.weightGrams || 0))
+      const safeValue = this.escapeHtml(`$${item.value || 0}`)
+      return `
+        <div class="row">
+          <div class="icon">${icon}</div>
+          <div>
+            <div class="name">${safeName}</div>
+            <div class="sub">
+              <span>${safeRarity}</span>
+              <span>${safeWeight}</span>
+              <span>${safeValue}</span>
+            </div>
+          </div>
+        </div>
+      `
+    }
+
+    if (this.bag.gold) {
+      this.bag.gold.innerHTML = gold.length ? gold.map(rowHtml).join('') : `<div class="row"><div class="icon"></div><div><div class="name">No gold yet</div><div class="sub">Dig tile by tile.</div></div></div>`
+    }
+    if (this.bag.junk) {
+      this.bag.junk.innerHTML = junk.length ? junk.map(rowHtml).join('') : `<div class="row"><div class="icon"></div><div><div class="name">No junk yet</div><div class="sub">That’s… probably good.</div></div></div>`
+    }
+  }
+
+  escapeHtml(s) {
+    return String(s)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#039;')
+  }
+
+  loadLegendaryBoard() {
+    try {
+      const raw = localStorage.getItem('prospector_legendary_board_v1')
+      if (!raw) return []
+      const parsed = JSON.parse(raw)
+      return Array.isArray(parsed) ? parsed : []
+    } catch {
+      return []
+    }
+  }
+
+  saveLegendaryBoard() {
+    try {
+      localStorage.setItem('prospector_legendary_board_v1', JSON.stringify(this.legendaryBoard))
+    } catch {
+      // ignore
+    }
+  }
+
+  toggleLegendaryPanel() {
+    if (this.legendaryOpen) this.closeLegendaryPanel()
+    else this.openLegendaryPanel()
+  }
+
+  openLegendaryPanel() {
+    if (!this.legendary?.root) return
+    this.legendaryOpen = true
+    this.movementPausedUntilMs = Number.POSITIVE_INFINITY
+    this.renderLegendaryBoard()
+    this.legendary.root.setAttribute('aria-hidden', 'false')
+  }
+
+  closeLegendaryPanel() {
+    if (!this.legendary?.root) return
+    if (!this.legendaryOpen) return
+    this.legendaryOpen = false
+    this.legendary.root.setAttribute('aria-hidden', 'true')
+    this.movementPausedUntilMs = this.time.now + 120
+  }
+
+  renderLegendaryBoard() {
+    if (!this.legendary?.rows) return
+    const rows = [...(this.legendaryBoard || [])].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 25)
+
+    if (rows.length === 0) {
+      this.legendary.rows.innerHTML =
+        `<tr><td colspan="6" style="padding: 12px 8px;">No legendary finds yet.</td></tr>`
+      return
+    }
+
+    this.legendary.rows.innerHTML = rows
+      .map((r, i) => {
+        const name = this.escapeHtml(r.name)
+        const rarity = this.escapeHtml(r.rarity)
+        const date = this.escapeHtml(r.date)
+        const weight = this.escapeHtml(this.formatGrams(r.weightGrams))
+        const value = this.escapeHtml(String(r.value))
+        return `
+          <tr>
+            <td class="mono">${i + 1}</td>
+            <td>${name}</td>
+            <td class="mono">${weight}</td>
+            <td>${rarity}</td>
+            <td class="mono">$${value}</td>
+            <td class="mono">${date}</td>
+          </tr>
+        `
+      })
+      .join('')
+  }
+
+  maybeRecordLegendary(found) {
+    // Track biggest LEGENDARY nuggets ever found (locally).
+    if (found.type !== 'gold') return { isRecord: false, rank: null }
+    if (found.rarity?.name !== 'Legendary') return { isRecord: false, rank: null }
+
+    const entry = {
+      name: found.displayName || 'Legendary Find',
+      weightGrams: Number(found.weightGrams || 0),
+      rarity: found.rarity?.name || 'Legendary',
+      value: Number(found.value || 0),
+      date: new Date().toISOString().slice(0, 10)
+    }
+
+    this.legendaryBoard = [...(this.legendaryBoard || []), entry].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 50)
+    this.saveLegendaryBoard()
+    this.renderLegendaryBoard()
+
+    const rank = this.legendaryBoard.findIndex(
+      (e) => e.name === entry.name && e.weightGrams === entry.weightGrams && e.date === entry.date
+    )
+
+    return { isRecord: rank >= 0 && rank < 10, rank }
+  }
+
+  openEncounter(found, nuggetName) {
+    if (!this.encounter?.root) return
+
+    this.encounterOpen = true
+    this.movementPausedUntilMs = Number.POSITIVE_INFINITY
+
+    // Delay before the popup can be dismissed (rare/legendary linger longer)
+    const rarity = found.rarity?.name || 'Common'
+    const delayMs =
+      rarity === 'Legendary'
+        ? 1700
+        : rarity === 'Epic'
+          ? 1400
+          : rarity === 'Rare'
+            ? 1200
+            : 800
+    this.encounterCanDismissAtMs = this.time.now + delayMs
+    if (this.encounter.close) this.encounter.close.disabled = true
+
+    // Populate fields
+    if (this.encounter.name) this.encounter.name.textContent = nuggetName
+    if (this.encounter.weight) this.encounter.weight.textContent = this.formatGrams(found.weightGrams)
+    if (this.encounter.rarity) this.encounter.rarity.textContent = found.rarity.name
+    if (this.encounter.value) this.encounter.value.textContent = `$${found.value}`
+
+    // Rare drama class
+    const root = this.encounter.root
+    root.classList.remove('rare', 'legendary', 'historic')
+    if (found.rarity.name === 'Rare' || found.rarity.name === 'Epic') root.classList.add('rare')
+    if (found.rarity.name === 'Legendary') root.classList.add('legendary')
+
+    // Generate art (gold blob vs junk icon)
+    if (found.type === 'junk') this.renderJunkArt(this.encounter.canvas, found)
+    else this.renderNuggetArt(this.encounter.canvas, found)
+
+    root.setAttribute('aria-hidden', 'false')
+  }
+
+  canDismissEncounter() {
+    return this.time.now >= (this.encounterCanDismissAtMs || 0)
+  }
+
+  makeGoldIconDataUrl(found) {
+    const c = document.createElement('canvas')
+    c.width = 64
+    c.height = 64
+    this.renderNuggetArt(c, found)
+    return c.toDataURL('image/png')
+  }
+
+  makeJunkIconDataUrl(found) {
+    const c = document.createElement('canvas')
+    c.width = 64
+    c.height = 64
+    this.renderJunkArt(c, found)
+    return c.toDataURL('image/png')
+  }
+
+  renderJunkArt(canvas, found) {
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const seed = `${found.x.toFixed(2)}:${found.y.toFixed(2)}:${found.junk?.id || 'junk'}`
+    const rng = new Phaser.Math.RandomDataGenerator([seed])
+
+    const w = canvas.width
+    const h = canvas.height
+    ctx.clearRect(0, 0, w, h)
+
+    // muted metal palette
+    const metal = '#8a8476'
+    const dark = 'rgba(0,0,0,0.45)'
+    const highlight = 'rgba(255,255,255,0.25)'
+
+    const cx = w / 2
+    const cy = h / 2
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+
+    // soft backdrop
+    const grad = ctx.createRadialGradient(cx * 0.8, cy * 0.7, w * 0.05, cx, cy, w * 0.65)
+    grad.addColorStop(0, 'rgba(155,148,127,0.10)')
+    grad.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, w, h)
+
+    const id = found.junk?.id
+    ctx.strokeStyle = metal
+    ctx.lineWidth = Math.max(2, w * 0.06)
+    ctx.globalAlpha = 0.95
+
+    if (id === 'horseshoe') {
+      // U shape
+      ctx.beginPath()
+      ctx.arc(cx, cy + 2, w * 0.22, Math.PI * 0.15, Math.PI * 0.85, true)
+      ctx.stroke()
+      ctx.globalAlpha = 0.55
+      ctx.strokeStyle = dark
+      ctx.lineWidth = Math.max(2, w * 0.03)
+      ctx.beginPath()
+      ctx.arc(cx + 2, cy + 4, w * 0.18, Math.PI * 0.18, Math.PI * 0.82, true)
+      ctx.stroke()
+    } else if (id === 'casing') {
+      // bullet casing (rounded rect)
+      const rw = w * 0.34
+      const rh = h * 0.46
+      ctx.fillStyle = '#7f6a3a'
+      ctx.globalAlpha = 0.9
+      this.roundRectCanvas(ctx, cx - rw / 2, cy - rh / 2, rw, rh, w * 0.08)
+      ctx.fill()
+      ctx.globalAlpha = 0.5
+      ctx.strokeStyle = dark
+      ctx.lineWidth = 2
+      ctx.stroke()
+      ctx.globalAlpha = 0.25
+      ctx.strokeStyle = highlight
+      ctx.beginPath()
+      ctx.moveTo(cx - rw * 0.25, cy - rh * 0.10)
+      ctx.lineTo(cx - rw * 0.25, cy + rh * 0.20)
+      ctx.stroke()
+    } else if (id === 'nail') {
+      // bent nail
+      ctx.strokeStyle = metal
+      ctx.globalAlpha = 0.92
+      ctx.lineWidth = Math.max(3, w * 0.05)
+      ctx.beginPath()
+      ctx.moveTo(cx - w * 0.12, cy - h * 0.10)
+      ctx.lineTo(cx + w * 0.10, cy + h * 0.16)
+      ctx.lineTo(cx + w * 0.14, cy + h * 0.06)
+      ctx.stroke()
+    } else if (id === 'tin') {
+      // tin scrap
+      ctx.fillStyle = '#7a7f73'
+      ctx.globalAlpha = 0.85
+      ctx.beginPath()
+      ctx.moveTo(cx - w * 0.22, cy - h * 0.10)
+      ctx.lineTo(cx + w * 0.20, cy - h * 0.18)
+      ctx.lineTo(cx + w * 0.18, cy + h * 0.18)
+      ctx.lineTo(cx - w * 0.24, cy + h * 0.10)
+      ctx.closePath()
+      ctx.fill()
+      ctx.globalAlpha = 0.45
+      ctx.strokeStyle = dark
+      ctx.lineWidth = 2
+      ctx.stroke()
+    } else if (id === 'watch') {
+      // broken watch
+      ctx.globalAlpha = 0.9
+      ctx.fillStyle = '#6c6f66'
+      ctx.beginPath()
+      ctx.arc(cx, cy, w * 0.20, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.globalAlpha = 0.35
+      ctx.strokeStyle = highlight
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.arc(cx - 2, cy - 2, w * 0.16, 0, Math.PI * 2)
+      ctx.stroke()
+      // cracked hand
+      ctx.globalAlpha = 0.55
+      ctx.strokeStyle = dark
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(cx, cy)
+      ctx.lineTo(cx + w * 0.10, cy - h * 0.06)
+      ctx.stroke()
+    } else if (id === 'cap') {
+      // bottle cap (simple gear-ish)
+      const r = w * 0.20
+      ctx.globalAlpha = 0.9
+      ctx.fillStyle = '#7a6f5a'
+      ctx.beginPath()
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2
+        const rr = r * (i % 2 === 0 ? 1.0 : 0.82)
+        ctx.lineTo(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr)
+      }
+      ctx.closePath()
+      ctx.fill()
+      ctx.globalAlpha = 0.35
+      ctx.strokeStyle = dark
+      ctx.lineWidth = 2
+      ctx.stroke()
+    } else {
+      // fallback fun blob
+      ctx.fillStyle = '#7a7f73'
+      ctx.globalAlpha = 0.75
+      ctx.beginPath()
+      ctx.arc(cx, cy, w * 0.18, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // tiny doodle sparkle for funny items
+    if (found.junk?.funny && rng.frac() < 0.6) {
+      ctx.globalAlpha = 0.25
+      ctx.strokeStyle = highlight
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(cx + w * 0.18, cy - h * 0.16)
+      ctx.lineTo(cx + w * 0.24, cy - h * 0.10)
+      ctx.lineTo(cx + w * 0.18, cy - h * 0.04)
+      ctx.stroke()
+    }
+
+    ctx.globalAlpha = 1
+  }
+
+  roundRectCanvas(ctx, x, y, w, h, r) {
+    const rr = Math.max(0, Math.min(r, Math.min(w, h) / 2))
+    ctx.beginPath()
+    ctx.moveTo(x + rr, y)
+    ctx.arcTo(x + w, y, x + w, y + h, rr)
+    ctx.arcTo(x + w, y + h, x, y + h, rr)
+    ctx.arcTo(x, y + h, x, y, rr)
+    ctx.arcTo(x, y, x + w, y, rr)
+    ctx.closePath()
+  }
+
+  closeEncounter() {
+    if (!this.encounter?.root) return
+    if (!this.encounterOpen) return
+    if (!this.canDismissEncounter()) return
+
+    this.encounterOpen = false
+    this.encounter.root.setAttribute('aria-hidden', 'true')
+    this.movementPausedUntilMs = this.time.now + 120
+  }
+
+  renderNuggetArt(canvas, found) {
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const seed = `${found.x.toFixed(2)}:${found.y.toFixed(2)}:${found.weightGrams.toFixed(3)}`
+    const rng = new Phaser.Math.RandomDataGenerator([seed])
+
+    const w = canvas.width
+    const h = canvas.height
+    ctx.clearRect(0, 0, w, h)
+
+    // Soft vignette behind the nugget
+    const grad = ctx.createRadialGradient(w * 0.35, h * 0.30, w * 0.05, w * 0.5, h * 0.55, w * 0.6)
+    grad.addColorStop(0, 'rgba(202,163,58,0.10)')
+    grad.addColorStop(1, 'rgba(0,0,0,0)')
+    ctx.fillStyle = grad
+    ctx.fillRect(0, 0, w, h)
+
+    // Nugget blob made from a jittered polygon
+    const cx = w / 2
+    const cy = h / 2
+    const baseR = 34 + Math.min(26, Math.sqrt(found.weightGrams) * 4)
+    const spikes = 14
+
+    const points = []
+    for (let i = 0; i < spikes; i++) {
+      const ang = (i / spikes) * Math.PI * 2
+      const jitter = rng.realInRange(-0.25, 0.25)
+      const r = baseR * (1 + jitter) * rng.realInRange(0.88, 1.08)
+      points.push({ x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r })
+    }
+
+    // Fill
+    ctx.beginPath()
+    ctx.moveTo(points[0].x, points[0].y)
+    for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y)
+    ctx.closePath()
+
+    const gold = found.rarity.name === 'Legendary' ? '#ffe08a' : found.rarity.name === 'Epic' ? '#ffd26a' : '#caa33a'
+    ctx.fillStyle = gold
+    ctx.globalAlpha = 0.95
+    ctx.fill()
+
+    // Edge + facets
+    ctx.globalAlpha = 0.55
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)'
+    ctx.lineWidth = 2
+    ctx.stroke()
+
+    ctx.globalAlpha = 0.25
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'
+    ctx.lineWidth = 1
+    for (let i = 0; i < 6; i++) {
+      ctx.beginPath()
+      ctx.moveTo(cx + rng.realInRange(-20, 20), cy + rng.realInRange(-20, 20))
+      ctx.lineTo(cx + rng.realInRange(-20, 20), cy + rng.realInRange(-20, 20))
+      ctx.stroke()
+    }
+
+    ctx.globalAlpha = 1
   }
 
   armAudioOnFirstGesture() {
@@ -98,11 +891,77 @@ class MainScene extends Phaser.Scene {
       if (!Ctx) return
       this.audioCtx = new Ctx()
       this.audioEnabled = true
+
+      // Subtle ambient bed (no external files).
+      // Kept very quiet to avoid fatigue.
+      this.startAmbientAudio()
     }
 
     // Browsers require a user gesture before audio can play.
     this.input.once('pointerdown', enable)
-    this.input.keyboard.once('keydown', enable)
+    if (this.input.keyboard) {
+      this.input.keyboard.once('keydown', enable)
+    }
+  }
+
+  startAmbientAudio() {
+    if (!this.audioCtx || this.ambientStarted) return
+    this.ambientStarted = true
+
+    // Master ambient gain (very low)
+    const master = this.audioCtx.createGain()
+    master.gain.value = 0.018
+    master.connect(this.audioCtx.destination)
+    this.ambientMaster = master
+
+    // Low "ground hum" (two detuned sines)
+    const hum1 = this.audioCtx.createOscillator()
+    const hum2 = this.audioCtx.createOscillator()
+    hum1.type = 'sine'
+    hum2.type = 'sine'
+    hum1.frequency.value = 44
+    hum2.frequency.value = 55
+
+    const humGain = this.audioCtx.createGain()
+    humGain.gain.value = 0.55
+    hum1.connect(humGain)
+    hum2.connect(humGain)
+    humGain.connect(master)
+    hum1.start()
+    hum2.start()
+
+    // Soft wind/noise using a looping noise buffer + lowpass filter
+    const noiseBuffer = this.audioCtx.createBuffer(1, this.audioCtx.sampleRate * 2, this.audioCtx.sampleRate)
+    const data = noiseBuffer.getChannelData(0)
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.25
+
+    const noise = this.audioCtx.createBufferSource()
+    noise.buffer = noiseBuffer
+    noise.loop = true
+
+    const windFilter = this.audioCtx.createBiquadFilter()
+    windFilter.type = 'lowpass'
+    windFilter.frequency.value = 420
+
+    const windGain = this.audioCtx.createGain()
+    windGain.gain.value = 0.35
+
+    noise.connect(windFilter)
+    windFilter.connect(windGain)
+    windGain.connect(master)
+    noise.start()
+
+    // Slow drift of wind filter frequency (simple LFO)
+    const lfo = this.audioCtx.createOscillator()
+    lfo.type = 'sine'
+    lfo.frequency.value = 0.03
+    const lfoGain = this.audioCtx.createGain()
+    lfoGain.gain.value = 120
+    lfo.connect(lfoGain)
+    lfoGain.connect(windFilter.frequency)
+    lfo.start()
+
+    this.ambientNodes = { hum1, hum2, humGain, noise, windFilter, windGain, lfo, lfoGain }
   }
 
   beep(frequencyHz, durationMs = 55) {
@@ -135,10 +994,97 @@ class MainScene extends Phaser.Scene {
     osc.stop(t1)
   }
 
-  buildBakedBackground(worldWidth, worldHeight, creeks, props) {
+  recordSound() {
+    // A short "museum bell" shimmer (no external files)
+    if (!this.audioEnabled || !this.audioCtx) return
+    if (this.audioCtx.state === 'suspended') return
+
+    const t0 = this.audioCtx.currentTime
+    const out = this.audioCtx.destination
+
+    const play = (freq, gain, delay) => {
+      const osc = this.audioCtx.createOscillator()
+      const g = this.audioCtx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, t0 + delay)
+      g.gain.setValueAtTime(0.0001, t0 + delay)
+      g.gain.exponentialRampToValueAtTime(gain, t0 + delay + 0.01)
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + delay + 0.55)
+      osc.connect(g)
+      g.connect(out)
+      osc.start(t0 + delay)
+      osc.stop(t0 + delay + 0.6)
+    }
+
+    play(659.25, 0.035, 0.0)
+    play(880.0, 0.028, 0.03)
+    play(1174.66, 0.018, 0.07)
+  }
+
+  digSound() {
+    // Short tactile dig "thunk" with a little grit (no external files).
+    if (!this.audioEnabled || !this.audioCtx) return
+    if (this.audioCtx.state === 'suspended') return
+
+    const t0 = this.audioCtx.currentTime
+    const t1 = t0 + 0.09
+
+    // Low thud
+    const osc = this.audioCtx.createOscillator()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(110, t0)
+    osc.frequency.exponentialRampToValueAtTime(70, t1)
+
+    const thudGain = this.audioCtx.createGain()
+    thudGain.gain.setValueAtTime(0.0001, t0)
+    thudGain.gain.exponentialRampToValueAtTime(0.05, t0 + 0.01)
+    thudGain.gain.exponentialRampToValueAtTime(0.0001, t1)
+
+    // Grit (filtered noise)
+    const noiseBuffer = this.audioCtx.createBuffer(1, this.audioCtx.sampleRate * 0.08, this.audioCtx.sampleRate)
+    const data = noiseBuffer.getChannelData(0)
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.6
+    const noise = this.audioCtx.createBufferSource()
+    noise.buffer = noiseBuffer
+
+    const gritFilter = this.audioCtx.createBiquadFilter()
+    gritFilter.type = 'bandpass'
+    gritFilter.frequency.value = 680
+    gritFilter.Q.value = 0.9
+
+    const gritGain = this.audioCtx.createGain()
+    gritGain.gain.setValueAtTime(0.0001, t0)
+    gritGain.gain.exponentialRampToValueAtTime(0.018, t0 + 0.008)
+    gritGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.06)
+
+    osc.connect(thudGain)
+    thudGain.connect(this.audioCtx.destination)
+
+    noise.connect(gritFilter)
+    gritFilter.connect(gritGain)
+    gritGain.connect(this.audioCtx.destination)
+
+    osc.start(t0)
+    osc.stop(t1)
+    noise.start(t0)
+    noise.stop(t0 + 0.08)
+  }
+
+  buildBakedBackground(worldWidth, worldHeight, props) {
     const tileSize = 1024
     const cols = Math.ceil(worldWidth / tileSize)
     const rows = Math.ceil(worldHeight / tileSize)
+
+    if (this.backgroundTiles) {
+      this.backgroundTiles.destroy(true)
+      this.backgroundTiles = undefined
+    }
+    for (let ty = 0; ty < rows; ty++) {
+      for (let tx = 0; tx < cols; tx++) {
+        const bk = `bg_${tx}_${ty}`
+        if (this.textures.exists(bk)) this.textures.remove(bk)
+      }
+    }
 
     // One group for all tiles (static by nature; nothing updates per frame)
     this.backgroundTiles = this.add.group()
@@ -151,7 +1097,7 @@ class MainScene extends Phaser.Scene {
         const h = Math.min(tileSize, worldHeight - y0)
 
         const key = `bg_${tx}_${ty}`
-        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h, creeks, props))
+        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h, props))
 
         const img = this.add.image(x0, y0, key).setOrigin(0, 0)
         img.setDepth(-1000)
@@ -160,289 +1106,428 @@ class MainScene extends Phaser.Scene {
     }
   }
 
-  renderBackgroundTileToCanvas(key, x0, y0, w, h, creeks, props) {
+  renderBackgroundTileToCanvas(key, x0, y0, w, h, props) {
+    const ground = '#FFDE91'
+
     const canvas = document.createElement('canvas')
     canvas.width = w
     canvas.height = h
     const ctx = canvas.getContext('2d', { alpha: false })
 
-    // Seed per tile so results are deterministic but varied
-    const rng = new Phaser.Math.RandomDataGenerator([`prospector-bg:${x0},${y0}`])
-
-    // Base fill (dark earthy)
-    ctx.fillStyle = '#1f2418'
+    ctx.fillStyle = ground
     ctx.fillRect(0, 0, w, h)
 
-    // Broad biome washes (few big soft rectangles)
-    const biomeColors = ['#242a1b', '#2a2f1d', '#2c2a1f']
-    for (let i = 0; i < 10; i++) {
-      const c = biomeColors[rng.integerInRange(0, biomeColors.length - 1)]
-      const rw = rng.realInRange(280, 980)
-      const rh = rng.realInRange(260, 900)
-      const rx = rng.realInRange(-rw * 0.2, w + rw * 0.2)
-      const ry = rng.realInRange(-rh * 0.2, h + rh * 0.2)
-      ctx.globalAlpha = rng.realInRange(0.06, 0.12)
-      ctx.fillStyle = c
-      this.fillRoundedRectCanvas(ctx, rx - rw / 2, ry - rh / 2, rw, rh, rng.realInRange(30, 90))
-    }
-
-    // Faint shadows (subtle terrain lumps)
-    ctx.globalAlpha = 0.10
-    ctx.fillStyle = '#12150d'
-    for (let i = 0; i < 26; i++) {
-      const rw = rng.realInRange(50, 220)
-      const rh = rng.realInRange(40, 180)
-      const rx = rng.realInRange(0, w)
-      const ry = rng.realInRange(0, h)
-      this.fillRoundedRectCanvas(ctx, rx - rw / 2, ry - rh / 2, rw, rh, rng.realInRange(10, 30))
-    }
-
-    // Creek strokes (only segments intersecting this tile)
-    ctx.globalAlpha = 0.22
-    ctx.strokeStyle = '#1a1d12'
-    ctx.lineWidth = 10
-    ctx.lineCap = 'round'
-    ctx.lineJoin = 'round'
-    this.strokeCreeksOnTile(ctx, creeks, x0, y0, w, h)
-
-    ctx.globalAlpha = 0.10
-    ctx.strokeStyle = '#6b6046'
-    ctx.lineWidth = 4
-    this.strokeCreeksOnTile(ctx, creeks, x0, y0, w, h)
-
-    // Speckles (texture) — limited per tile to avoid massive CPU during bake
-    const speckleColors = ['#303625', '#262b1d', '#3a402d', '#2a2f20', '#332f23']
-    ctx.globalAlpha = 1
-    for (let i = 0; i < 2400; i++) {
-      const x = rng.realInRange(0, w)
-      const y = rng.realInRange(0, h)
-      const c = speckleColors[rng.integerInRange(0, speckleColors.length - 1)]
-      const a = rng.realInRange(0.03, 0.10)
-      const r = rng.realInRange(0.6, 1.8)
-      ctx.globalAlpha = a
-      ctx.fillStyle = c
-      ctx.beginPath()
-      ctx.arc(x, y, r, 0, Math.PI * 2)
-      ctx.fill()
-    }
-
-    // Props baked into background (no GameObjects)
+    this.drawGroundDetailsOnTile(ctx, x0, y0, w, h)
     this.drawPropsOnTile(ctx, props, x0, y0, w, h)
-
-    ctx.globalAlpha = 1
     return canvas
   }
 
-  fillRoundedRectCanvas(ctx, x, y, w, h, r) {
-    const rr = Math.max(0, Math.min(r, Math.min(w, h) / 2))
-    ctx.beginPath()
-    ctx.moveTo(x + rr, y)
-    ctx.arcTo(x + w, y, x + w, y + h, rr)
-    ctx.arcTo(x + w, y + h, x, y + h, rr)
-    ctx.arcTo(x, y + h, x, y, rr)
-    ctx.arcTo(x, y, x + w, y, rr)
-    ctx.closePath()
-    ctx.fill()
-  }
+  /** Baked 50×50 terrain accents; deterministic per world cell, ≤ one per tile. */
+  drawGroundDetailsOnTile(ctx, x0, y0, w, h) {
+    if (!this.textures.exists('ground_001')) return
+    const img = this.textures.get('ground_001').getSourceImage()
+    const iw = img.naturalWidth || img.width
+    const ih = img.naturalHeight || img.height
+    if (!iw || !ih) return
 
-  strokeCreeksOnTile(ctx, creeks, x0, y0, w, h) {
-    // Simple bounding-box reject to avoid doing work for far segments
-    const pad = 40
-    const minX = x0 - pad
-    const minY = y0 - pad
-    const maxX = x0 + w + pad
-    const maxY = y0 + h + pad
+    const cell = 50
+    const gxStart = Math.floor(x0 / cell) * cell
+    const gyStart = Math.floor(y0 / cell) * cell
 
-    for (const creek of creeks) {
-      for (let i = 1; i < creek.length; i++) {
-        const a = creek[i - 1]
-        const b = creek[i]
-        const segMinX = Math.min(a.x, b.x)
-        const segMaxX = Math.max(a.x, b.x)
-        const segMinY = Math.min(a.y, b.y)
-        const segMaxY = Math.max(a.y, b.y)
-        if (segMaxX < minX || segMinX > maxX || segMaxY < minY || segMinY > maxY) continue
-
-        ctx.beginPath()
-        ctx.moveTo(a.x - x0, a.y - y0)
-        ctx.lineTo(b.x - x0, b.y - y0)
-        ctx.stroke()
+    for (let gx = gxStart; gx < x0 + w; gx += cell) {
+      for (let gy = gyStart; gy < y0 + h; gy += cell) {
+        const txw = gx / cell
+        const tyw = gy / cell
+        const cellRng = new Phaser.Math.RandomDataGenerator(['prospector-gdt', this.worldSeed, txw, tyw])
+        if (cellRng.frac() >= 1 / 3) continue
+        const quarter = cellRng.integerInRange(0, 3)
+        const angle = quarter * (Math.PI * 0.5)
+        const lx = gx - x0 + cell * 0.5
+        const ly = gy - y0 + cell * 0.5
+        ctx.save()
+        ctx.globalAlpha = 0.4
+        ctx.translate(lx, ly)
+        ctx.rotate(angle)
+        ctx.drawImage(img, -cell * 0.5, -cell * 0.5, cell, cell)
+        ctx.restore()
+        ctx.globalAlpha = 1
       }
     }
   }
 
-  generatePropsData(worldWidth, worldHeight, creeks) {
-    const rng = new Phaser.Math.RandomDataGenerator(['prospector-props'])
-    const props = { trees: [], rocks: [], debris: [] }
-
-    for (let i = 0; i < 420; i++) {
-      const x = rng.realInRange(40, worldWidth - 40)
-      const y = rng.realInRange(40, worldHeight - 40)
-      const creekDist = this.distanceToCreeks(x, y, creeks)
-      if (creekDist < 70 && rng.frac() < 0.7) continue
-      if (rng.frac() < 0.5) props.trees.push({ x, y, canopy: rng.realInRange(8, 14), trunkH: rng.realInRange(14, 24) })
-    }
-
-    for (let i = 0; i < 520; i++) {
-      const x = rng.realInRange(40, worldWidth - 40)
-      const y = rng.realInRange(40, worldHeight - 40)
-      props.rocks.push({ x, y, r: rng.realInRange(2, 6), a: rng.realInRange(0.18, 0.35) })
-    }
-
-    for (let i = 0; i < 110; i++) {
-      const x = rng.realInRange(80, worldWidth - 80)
-      const y = rng.realInRange(80, worldHeight - 80)
-      const creekDist = this.distanceToCreeks(x, y, creeks)
-      if (creekDist > 160) continue
-      if (rng.frac() < 0.5) {
-        props.debris.push({ kind: 'plank', x, y, w: rng.realInRange(14, 34), h: rng.realInRange(2, 4) })
-      } else {
-        props.debris.push({ kind: 'crate', x, y, s: rng.realInRange(10, 18) })
+  generatePropsData(worldWidth, worldHeight) {
+    const cell = 50
+    const bushes = []
+    const nCellX = Math.floor(worldWidth / cell)
+    const nCellY = Math.floor(worldHeight / cell)
+    // Sparse: one deterministic roll per grid cell (~1.1% of cells)
+    for (let ty = 2; ty < nCellY - 2; ty++) {
+      for (let tx = 2; tx < nCellX - 2; tx++) {
+        const cellRng = new Phaser.Math.RandomDataGenerator(['prospector-bush', this.worldSeed, tx, ty])
+        if (cellRng.frac() >= 0.011) continue
+        const ox = cellRng.realInRange(-8, 8)
+        const oy = cellRng.realInRange(-8, 8)
+        const cx = tx * cell + cell * 0.5 + ox
+        const cy = ty * cell + cell * 0.5 + oy
+        bushes.push({
+          x: cx,
+          y: cy,
+          w: cellRng.realInRange(42, 54)
+        })
       }
     }
 
-    return props
+    const trees = []
+    // Sparse trees: skip bush cells; ~0.7% of remaining cells (2× prior density)
+    for (let ty = 4; ty < nCellY - 4; ty++) {
+      for (let tx = 4; tx < nCellX - 4; tx++) {
+        const bushRng = new Phaser.Math.RandomDataGenerator(['prospector-bush', this.worldSeed, tx, ty])
+        if (bushRng.frac() < 0.011) continue
+        const treeRng = new Phaser.Math.RandomDataGenerator(['prospector-tree', this.worldSeed, tx, ty])
+        if (treeRng.frac() >= 0.007) continue
+        const ox = treeRng.realInRange(-14, 14)
+        const oy = treeRng.realInRange(-10, 8)
+        trees.push({
+          x: tx * cell + cell * 0.5 + ox,
+          y: (ty + 1) * cell - 3 + oy,
+          w: treeRng.realInRange(144, 196)
+        })
+      }
+    }
+
+    return { bushes, trees }
+  }
+
+  /**
+   * Appends one `tree-001` spot to `props.trees` (baked in `drawPropsOnTile`) near `(px, py)`.
+   * Does not touch `props.bushes` / `bush_001`.
+   */
+  ensureNearPlayerTree(props, px, py, worldWidth, worldHeight) {
+    const trees = props.trees || (props.trees = [])
+    const cell = 50
+    const treeRng = new Phaser.Math.RandomDataGenerator(['prospector-near-tree', this.worldSeed])
+    const ty = Math.floor(py / cell)
+    const treeY = (ty + 1) * cell - 3 + treeRng.realInRange(-4, 6)
+    const w = treeRng.realInRange(144, 196)
+    const dir = treeRng.frac() < 0.5 ? -1 : 1
+    const offset = treeRng.realInRange(92, 168)
+    const margin = Math.max(w * 0.5 + 12, 100)
+    const treeX = Phaser.Math.Clamp(px + offset * dir, margin, worldWidth - margin)
+    trees.push({ x: treeX, y: treeY, w })
+  }
+
+  drawBakedPropImage(ctx, textureKey, wx, wy, x0, y0, w, h, targetW, anchorY = 0.82, smoothing = true) {
+    if (!this.textures.exists(textureKey)) return
+    const img = this.textures.get(textureKey).getSourceImage()
+    const iw = img.naturalWidth || img.width
+    const ih = img.naturalHeight || img.height
+    if (!iw || !ih) return
+    const th = (targetW / iw) * ih
+    const dx = wx - x0 - targetW * 0.5
+    const dy = wy - y0 - th * anchorY
+    const pad = 140
+    if (dx > w + pad || dy > h + pad || dx + targetW < -pad || dy + th < -pad) return
+    ctx.save()
+    ctx.imageSmoothingEnabled = smoothing
+    ctx.globalAlpha = 1
+    ctx.drawImage(img, 0, 0, iw, ih, Math.round(dx), Math.round(dy), Math.round(targetW), Math.round(th))
+    ctx.restore()
   }
 
   drawPropsOnTile(ctx, props, x0, y0, w, h) {
-    // Trees
     ctx.save()
-    for (const t of props.trees) {
-      const x = t.x - x0
-      const y = t.y - y0
-      if (x < -30 || y < -40 || x > w + 30 || y > h + 30) continue
-
-      ctx.globalAlpha = 0.5
-      ctx.fillStyle = '#3a2f22'
-      ctx.fillRect(x - 1, y + 3, 2, t.trunkH)
-      ctx.globalAlpha = 0.7
-      ctx.fillStyle = '#2f3a26'
-      ctx.beginPath()
-      ctx.arc(x, y, t.canopy, 0, Math.PI * 2)
-      ctx.fill()
+    for (const b of props.bushes || []) {
+      this.drawBakedPropImage(ctx, 'bush_001', b.x, b.y, x0, y0, w, h, b.w, 0.9, true)
     }
-
-    // Rocks
-    for (const r of props.rocks) {
-      const x = r.x - x0
-      const y = r.y - y0
-      if (x < -10 || y < -10 || x > w + 10 || y > h + 10) continue
-
-      ctx.globalAlpha = r.a
-      ctx.fillStyle = '#3a3f31'
-      ctx.beginPath()
-      ctx.arc(x, y, r.r, 0, Math.PI * 2)
-      ctx.fill()
-    }
-
-    // Debris
-    ctx.globalAlpha = 0.22
-    ctx.fillStyle = '#6b6046'
-    ctx.strokeStyle = '#6b6046'
-    ctx.lineWidth = 2
-    for (const d of props.debris) {
-      const x = d.x - x0
-      const y = d.y - y0
-      if (x < -40 || y < -40 || x > w + 40 || y > h + 40) continue
-
-      if (d.kind === 'plank') {
-        ctx.fillRect(x - d.w / 2, y - d.h / 2, d.w, d.h)
-      } else {
-        ctx.strokeRect(x - d.s / 2, y - d.s / 2, d.s, d.s)
+    if (this.textures.exists(TREE_SPRITE_KEY)) {
+      for (const t of props.trees || []) {
+        if (!t || typeof t.x !== 'number' || typeof t.y !== 'number' || typeof t.w !== 'number') continue
+        // anchorY 1 = base at (t.x, t.y), matches Phaser setOrigin(0.5, 1) when trees were sprites
+        this.drawBakedPropImage(ctx, TREE_SPRITE_KEY, t.x, t.y, x0, y0, w, h, t.w, 1, true)
       }
     }
     ctx.restore()
   }
 
-  generateCreeks(worldWidth, worldHeight, count) {
-    const rng = new Phaser.Math.RandomDataGenerator(['prospector-creeks'])
-    const creeks = []
-
-    for (let i = 0; i < count; i++) {
-      // Start somewhere near the left edge and meander to the right
-      let x = rng.realInRange(0, worldWidth * 0.15)
-      let y = rng.realInRange(worldHeight * 0.12, worldHeight * 0.88)
-      const points = [{ x, y }]
-
-      const steps = 18
-      for (let s = 0; s < steps; s++) {
-        x += rng.realInRange(worldWidth / steps * 0.75, worldWidth / steps * 1.05)
-        y += rng.realInRange(-220, 220)
-        y = Phaser.Math.Clamp(y, 120, worldHeight - 120)
-        points.push({ x: Phaser.Math.Clamp(x, 0, worldWidth), y })
-      }
-
-      creeks.push(points)
-    }
-
-    return creeks
+  rollShallowClusterGrams(rng) {
+    // Tiny paydirt: keeps shallow patches from reading like “jackpot fields”.
+    const u = rng.frac() * 0.998
+    const g = -Math.log(1 - u) * 0.4
+    return Phaser.Math.Clamp(g * rng.realInRange(0.82, 1.12), 0.06, 3.8)
   }
 
-  distanceToCreeks(x, y, creeks) {
-    let best = Infinity
-    for (const creek of creeks) {
-      for (let i = 1; i < creek.length; i++) {
-        const a = creek[i - 1]
-        const b = creek[i]
-        const d = this.distancePointToSegment(x, y, a.x, a.y, b.x, b.y)
-        if (d < best) best = d
-      }
-    }
-    return best
-  }
-
-  distancePointToSegment(px, py, ax, ay, bx, by) {
-    const abx = bx - ax
-    const aby = by - ay
-    const apx = px - ax
-    const apy = py - ay
-    const abLen2 = abx * abx + aby * aby
-    const t = abLen2 === 0 ? 0 : Phaser.Math.Clamp((apx * abx + apy * aby) / abLen2, 0, 1)
-    const cx = ax + abx * t
-    const cy = ay + aby * t
-    return Phaser.Math.Distance.Between(px, py, cx, cy)
-  }
-
-  spawnHiddenGoldNodes(worldWidth, worldHeight, count, creeks) {
-    const rng = new Phaser.Math.RandomDataGenerator(['prospector-gold'])
-    const nodes = []
-
-    // Keep nodes away from the very edges (feels nicer to discover)
+  spawnHiddenTargets(worldWidth, worldHeight, counts) {
+    const rng = new Phaser.Math.RandomDataGenerator(['prospector-targets', this.worldSeed])
+    const targets = []
     const margin = 80
 
-    for (let i = 0; i < count; i++) {
-      // Bias spawns towards creeks (dry creek gold vibes)
-      let x = 0
-      let y = 0
-      for (let tries = 0; tries < 60; tries++) {
-        x = rng.realInRange(margin, worldWidth - margin)
-        y = rng.realInRange(margin, worldHeight - margin)
-        const d = this.distanceToCreeks(x, y, creeks)
-        const p = Phaser.Math.Clamp(1 - d / 320, 0, 1)
-        if (rng.frac() < 0.15 + p * 0.85) break
-      }
+    const spawnUniform = () => ({
+      x: rng.realInRange(margin, worldWidth - margin),
+      y: rng.realInRange(margin, worldHeight - margin)
+    })
 
-      const weightGrams = this.rollNuggetWeightGrams(rng)
+    const minAnchorSep = rng.realInRange(760, 1120)
+    const pickClusterAnchor = (existing) => {
+      for (let tries = 0; tries < 120; tries++) {
+        const p = spawnUniform()
+        let ok = true
+        for (const e of existing) {
+          if (Phaser.Math.Distance.Between(p.x, p.y, e.x, e.y) < minAnchorSep) {
+            ok = false
+            break
+          }
+        }
+        if (ok) return p
+      }
+      return spawnUniform()
+    }
+
+    const clusterPointNear = (ax, ay, used, minDist) => {
+      for (let tries = 0; tries < 45; tries++) {
+        const ang = rng.realInRange(0, Math.PI * 2)
+        const rad = rng.realInRange(28, 138)
+        const x = Phaser.Math.Clamp(ax + Math.cos(ang) * rad, margin, worldWidth - margin)
+        const y = Phaser.Math.Clamp(ay + Math.sin(ang) * rad, margin, worldHeight - margin)
+        let ok = true
+        for (const u of used) {
+          if (Phaser.Math.Distance.Between(x, y, u.x, u.y) < minDist) ok = false
+        }
+        if (ok) return { x, y }
+      }
+      return { x: ax, y: ay }
+    }
+
+    const addGold = (x, y, clusterMode) => {
+      const weightGrams =
+        clusterMode === 'shallow' ? this.rollShallowClusterGrams(rng) : this.rollNuggetWeightGrams(rng)
       const rarity = this.rarityFromWeight(weightGrams)
       const value = this.valueFromWeight(weightGrams, rarity)
+      let depth = this.rollGoldDepthLayers(rng, weightGrams, rarity)
+      if (clusterMode === 'shallow' && rng.frac() < 0.74) {
+        depth = Math.min(depth, rng.integerInRange(2, 5))
+      } else if (clusterMode === 'deep' && rng.frac() < 0.65) {
+        depth = Math.max(depth, rng.integerInRange(5, 9))
+      }
+      depth = Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
 
-      // Create the node game object now, but keep it invisible until found
       const node = this.add.circle(x, y, 8, 0xcaa33a, 1).setVisible(false)
       const ring = this.add.circle(x, y, 14).setStrokeStyle(2, 0xffe08a, 0.85).setVisible(false)
-
-      nodes.push({
+      targets.push({
+        type: 'gold',
         x,
         y,
         weightGrams,
         rarity,
         value,
+        depth,
         revealed: false,
         node,
         ring
       })
     }
 
-    return nodes
+    const addJunk = (x, y) => {
+      const junk = this.rollJunk(rng)
+      const weightGrams = this.rollJunkWeightGrams(rng, junk)
+      const rarity = this.junkRarity(junk)
+      const value = this.junkValue(weightGrams, rarity)
+      const depth = this.rollJunkDepthLayers(rng)
+      const node = this.add.circle(x, y, 7, 0x8a8476, 1).setVisible(false)
+      const ring = this.add.circle(x, y, 13).setStrokeStyle(2, 0x9b947f, 0.75).setVisible(false)
+      targets.push({
+        type: 'junk',
+        x,
+        y,
+        weightGrams,
+        rarity,
+        value,
+        depth,
+        junk,
+        revealed: false,
+        node,
+        ring
+      })
+    }
+
+    let goldLeft = counts.gold
+    let junkLeft = counts.junk
+
+    const anchors = []
+    const nClusters = rng.integerInRange(6, 9)
+    for (let c = 0; c < nClusters; c++) {
+      anchors.push(pickClusterAnchor(anchors))
+    }
+
+    for (const anchor of anchors) {
+      if (goldLeft <= 0 && junkLeft <= 0) break
+      const roll = rng.frac()
+      const usedLocal = [{ x: anchor.x, y: anchor.y }]
+
+      if (roll < 0.36 && goldLeft > 0) {
+        // Shallow patch: a few small nuggets, easy depth
+        const n = rng.integerInRange(2, 4)
+        for (let i = 0; i < n && goldLeft > 0; i++) {
+          const p = clusterPointNear(anchor.x, anchor.y, usedLocal, 36)
+          usedLocal.push(p)
+          addGold(p.x, p.y, 'shallow')
+          goldLeft--
+        }
+      } else if (roll < 0.58 && goldLeft > 0) {
+        // Deeper pocket: fewer pieces, normal weight roll (legendary odds unchanged)
+        const n = rng.integerInRange(2, 3)
+        for (let i = 0; i < n && goldLeft > 0; i++) {
+          const p = clusterPointNear(anchor.x, anchor.y, usedLocal, 42)
+          usedLocal.push(p)
+          addGold(p.x, p.y, 'deep')
+          goldLeft--
+        }
+      } else {
+        // Mixed dig site: gold + junk — detector stays ambiguous
+        const gN = goldLeft > 0 ? rng.integerInRange(1, 2) : 0
+        const jN = junkLeft > 0 ? rng.integerInRange(1, 3) : 0
+        for (let i = 0; i < gN && goldLeft > 0; i++) {
+          const p = clusterPointNear(anchor.x, anchor.y, usedLocal, 34)
+          usedLocal.push(p)
+          addGold(p.x, p.y, 'standard')
+          goldLeft--
+        }
+        for (let i = 0; i < jN && junkLeft > 0; i++) {
+          const p = clusterPointNear(anchor.x, anchor.y, usedLocal, 32)
+          usedLocal.push(p)
+          addJunk(p.x, p.y)
+          junkLeft--
+        }
+      }
+    }
+
+    while (goldLeft > 0) {
+      const { x, y } = spawnUniform()
+      addGold(x, y, 'standard')
+      goldLeft--
+    }
+
+    while (junkLeft > 0) {
+      const { x, y } = spawnUniform()
+      addJunk(x, y)
+      junkLeft--
+    }
+
+    return targets
+  }
+
+  pickWeightedDepth(rng, weights) {
+    const max = Math.min(weights.length, this.dig.maxDepth)
+    let sum = 0
+    for (let i = 0; i < max; i++) sum += weights[i]
+    let r = rng.realInRange(0, sum)
+    for (let i = 0; i < max; i++) {
+      r -= weights[i]
+      if (r <= 0) return i + 1
+    }
+    return max
+  }
+
+  rollGoldDepthLayers(rng, weightGrams, rarity) {
+    // Depth 1 is intentionally rare for gold; most finds need several digs.
+    // Common has a wide depth spread; bigger/rarer tiers skew deeper; legendary often bottoms-out.
+    const name = rarity.name
+
+    // weights[index] = weight for depth (index + 1), length = maxDepth (10)
+    let weights
+    if (name === 'Legendary') {
+      weights = [1, 1, 2, 3, 5, 9, 14, 20, 26, 34]
+    } else if (name === 'Epic') {
+      weights = [1, 2, 5, 10, 15, 17, 16, 14, 13, 11]
+    } else if (name === 'Rare') {
+      weights = [2, 6, 11, 15, 17, 16, 14, 13, 5, 3]
+    } else if (name === 'Uncommon') {
+      weights = [3, 11, 14, 15, 14, 13, 12, 11, 5, 2]
+    } else {
+      // Common — wide range; layer 1 still uncommon (~few %)
+      weights = [4, 14, 16, 15, 14, 12, 11, 10, 3, 1]
+    }
+
+    // Heavier nuggets within the same rarity pull slightly deeper (ties weight toward tail)
+    const deepBias = Phaser.Math.Clamp((weightGrams - 0.3) / 40, 0, 1)
+    if (deepBias > 0.25 && name !== 'Legendary') {
+      const extra = Math.round(deepBias * 3)
+      for (let i = 0; i < weights.length; i++) {
+        weights[i] *= 1 + (i / (weights.length - 1)) * extra * 0.35
+      }
+    }
+
+    let depth = this.pickWeightedDepth(rng, weights)
+
+    // Small jitter keeps pacing unpredictable without flattening rarity curves
+    if (rng.frac() < 0.28) {
+      depth += rng.integerInRange(-1, 1)
+    }
+
+    return Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
+  }
+
+  rollJunkDepthLayers(rng) {
+    // Any depth; mix uniform draws so junk signals stay ambiguous
+    let d = rng.integerInRange(1, this.dig.maxDepth)
+    if (rng.frac() < 0.26) {
+      d = rng.integerInRange(1, this.dig.maxDepth)
+    }
+    if (rng.frac() < 0.12) {
+      d = rng.integerInRange(1, Math.min(4, this.dig.maxDepth))
+    }
+    if (rng.frac() < 0.12) {
+      d = rng.integerInRange(Math.max(1, this.dig.maxDepth - 3), this.dig.maxDepth)
+    }
+    return Phaser.Math.Clamp(d, 1, this.dig.maxDepth)
+  }
+
+  rollJunk(rng) {
+    // Weighted selection; keep uncertainty high.
+    const items = [
+      { id: 'horseshoe', name: 'Rusted horseshoe', w: 18, funny: false },
+      { id: 'casing', name: 'Old bullet casing', w: 20, funny: false },
+      { id: 'nail', name: 'Bent nail', w: 22, funny: false },
+      { id: 'tin', name: 'Tin scrap', w: 24, funny: false },
+      { id: 'watch', name: 'Broken watch', w: 6, funny: true },
+      { id: 'cap', name: 'Bottle cap', w: 10, funny: true }
+    ]
+
+    const total = items.reduce((s, it) => s + it.w, 0)
+    let t = rng.realInRange(0, total)
+    for (const it of items) {
+      t -= it.w
+      if (t <= 0) return it
+    }
+    return items[0]
+  }
+
+  rollJunkWeightGrams(rng, junk) {
+    // Mostly light-ish, with occasional heavier bits (horseshoe, tin).
+    const base = -Math.log(1 - rng.frac()) * 8
+    const bump =
+      junk.id === 'horseshoe'
+        ? rng.realInRange(30, 90)
+        : junk.id === 'tin'
+          ? rng.realInRange(10, 40)
+          : junk.id === 'watch'
+            ? rng.realInRange(8, 18)
+            : rng.realInRange(2, 12)
+    return base + bump
+  }
+
+  junkRarity(junk) {
+    // Junk rarity is simpler and mostly low-tier.
+    if (junk.id === 'watch') return { name: 'Rare', color: '#caa33a', multiplier: 1.1 }
+    if (junk.id === 'horseshoe') return { name: 'Uncommon', color: '#b8b19a', multiplier: 1.0 }
+    if (junk.id === 'cap') return { name: 'Uncommon', color: '#b8b19a', multiplier: 1.0 }
+    return { name: 'Common', color: '#9b947f', multiplier: 1.0 }
+  }
+
+  junkValue(weightGrams, rarity) {
+    const base = 1
+    const per10g = 1
+    const v = base + Math.floor(weightGrams / 10) * per10g
+    return Math.min(9, Math.round(v * (rarity.multiplier || 1)))
   }
 
   rollNuggetWeightGrams(rng) {
@@ -455,7 +1540,7 @@ class MainScene extends Phaser.Scene {
     // Ultra-rare bonus "lumps"
     if (rng.frac() < 0.06) return grams + rng.realInRange(1.5, 6) // rare bump
     if (rng.frac() < 0.015) return grams + rng.realInRange(8, 25) // very rare
-    if (rng.frac() < 0.003) return grams + rng.realInRange(30, 80) // legendary
+    if (rng.frac() < 0.0008) return grams + rng.realInRange(30, 90) // legendary (extremely uncommon)
 
     return grams
   }
@@ -478,13 +1563,20 @@ class MainScene extends Phaser.Scene {
       Legendary: ['Mythic', 'Sovereign', 'Starborn', 'Eternal']
     }
 
-    const nouns = ['Nugget', 'Flake', 'Chunk', 'Lump', 'Shard']
+    const nouns = ['Nugget', 'Flake', 'Chunk', 'Lump', 'Shard', 'Prize']
 
     const seed = `${found.x.toFixed(1)}:${found.y.toFixed(1)}:${found.rarity.name}`
     const rng = new Phaser.Math.RandomDataGenerator([seed])
     const adjList = adjectives[found.rarity.name] || adjectives.Common
     const adj = adjList[rng.integerInRange(0, adjList.length - 1)]
     const noun = nouns[rng.integerInRange(0, nouns.length - 1)]
+
+    // Extra flair for rare finds
+    if (found.rarity.name === 'Epic' || found.rarity.name === 'Legendary') {
+      const epithets = ['of Red Dust', 'of Dry River', 'of Sun and Silt', 'from the Deep Cut', 'of the Old Drift']
+      const prefix = found.rarity.name === 'Legendary' ? 'The ' : ''
+      return `${prefix}${adj} ${noun} ${epithets[rng.integerInRange(0, epithets.length - 1)]}`
+    }
 
     // Tiny extra flair for big nuggets
     if (found.weightGrams >= 10 && rng.frac() < 0.5) {
@@ -508,12 +1600,12 @@ class MainScene extends Phaser.Scene {
   }
 
   updateLeaderboardUI() {
-    if (this.foundNuggets.length === 0) {
+    if (this.foundGold.length === 0) {
       this.hudSet('leaderboard', 'Top Nuggets\n—')
       return
     }
 
-    const top = [...this.foundNuggets].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 5)
+    const top = [...this.foundGold].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 5)
 
     const lines = ['Top Nuggets']
     for (let i = 0; i < top.length; i++) {
@@ -523,177 +1615,197 @@ class MainScene extends Phaser.Scene {
     this.hudSet('leaderboard', lines.join('\n'))
   }
 
-  nearestGoldDistance(x, y) {
-    let best = Infinity
-    for (const n of this.goldNodes) {
+  buriedSignalMass(n) {
+    const w = n.weightGrams || 0
+    const m = n.rarity?.multiplier ?? 1
+    return w * m
+  }
+
+  nearestBuriedTargetInfo(px, py) {
+    let best = {
+      distance: Infinity,
+      horiz: Infinity,
+      depthRemaining: 0,
+      mass: 0,
+      sameTile: false
+    }
+
+    const pt = this.getTileAt(px, py)
+
+    for (const n of this.targets) {
       if (n.revealed) continue
-      const d = Phaser.Math.Distance.Between(x, y, n.x, n.y)
-      if (d < best) best = d
+      const { tx, ty } = this.getTileAt(n.x, n.y)
+      const dug = this.getDepthAtTile(tx, ty)
+      const remaining = Math.max(0, (n.depth || 1) - dug)
+
+      const dx = n.x - px
+      const dy = n.y - py
+      const horiz = Math.sqrt(dx * dx + dy * dy)
+      const dz = remaining * this.dig.depthScalePx
+      const d = Math.sqrt(horiz * horiz + dz * dz)
+      if (d >= best.distance) continue
+
+      const sameTile = pt.tx === tx && pt.ty === ty
+      best = {
+        distance: d,
+        horiz,
+        depthRemaining: remaining,
+        mass: this.buriedSignalMass(n),
+        sameTile
+      }
     }
     return best
   }
 
-  detectorValueFromDistance(distance) {
-    // 0 (far) -> 100 (very close)
-    const maxRange = 700
-    if (!Number.isFinite(distance)) return 0
-    const t = Phaser.Math.Clamp(1 - distance / maxRange, 0, 1)
-    // Ease-in a bit so it stays quiet until you're genuinely close
-    const eased = t * t
+  effectiveBuriedDistance(info) {
+    if (!info || !Number.isFinite(info.distance)) return Infinity
+    const { distance, horiz, depthRemaining, sameTile } = info
+    const maxD = this.dig.maxDepth
+    const depthFrac = Phaser.Math.Clamp(depthRemaining / maxD, 0, 1)
+    // On the correct tile, tighten the effective distance as you dig down (meter climbs per layer).
+    const tileTighten = sameTile ? Phaser.Math.Linear(0.58, 1, depthFrac) : 1
+    // When horizontally aligned with the stack, weight the vertical component a bit more (3D already includes dz).
+    const ts = this.dig.tileSize * 0.52
+    const align = Phaser.Math.Clamp(1 - horiz / ts, 0, 1)
+    const depthBias = 1 + 0.5 * align * align
+    return (distance * tileTighten) / depthBias
+  }
+
+  detectorValueFromEffectiveDistance(effDist) {
+    const maxRange = 960
+    if (!Number.isFinite(effDist)) return 0
+    const t = Phaser.Math.Clamp(1 - effDist / maxRange, 0, 1)
+    const eased = Math.pow(t, 1.55)
     return Math.round(eased * 100)
   }
 
-  signalLabelFromDistance(distance) {
-    if (!Number.isFinite(distance)) return 'No signal'
-    if (distance <= 90) return 'Dig now'
-    if (distance <= 260) return 'Signal strong'
-    return 'Signal weak'
+  buriedDetectorLocked(info) {
+    if (!info || !Number.isFinite(info.distance)) return false
+    const tight = info.distance < 92
+    const stack =
+      info.sameTile && info.depthRemaining <= 2 && info.depthRemaining > 0 && info.horiz < this.dig.tileSize * 0.42
+    return tight || stack
+  }
+
+  signalLabelFromBuried(info, effDist, detectorVal, locked) {
+    if (!info || !Number.isFinite(effDist)) return 'No signal'
+    if (locked) return 'Lock steady — dig'
+    if (effDist > 560) return 'Signal weak'
+    if (effDist > 380) return 'Ground murmur'
+    if (effDist > 240) return 'Return building'
+    if (effDist > 130) return 'Signal strong'
+    if (effDist > 72 || detectorVal >= 78) return 'Dense pattern'
+    return 'Dig now'
   }
 
   tryDig() {
     const px = this.player.x
     const py = this.player.y
-    const digRadius = 70
+    // Dig affects the current tile only (layered excavation)
+    const { tx, ty } = this.getTileAt(px, py)
+    const current = this.getDepthAtTile(tx, ty)
+    const next = Math.min(this.dig.maxDepth, current + 1)
+    this.setDepthAtTile(tx, ty, next)
+    // Recompute detector immediately so each layer feels responsive (not 200ms stale).
+    this.nextDetectorUpdateAtMs = 0
 
+    // Tactile feedback (cheap, one-shot)
+    this.digSound()
+    if (this.dirtParticles) {
+      const ts = this.dig.tileSize
+      this.dirtParticles.emitParticleAt(tx * ts + ts / 2, ty * ts + ts / 2, 6)
+    }
+
+    // Only reveal something if we've dug deep enough at its tile.
+    // Signals remain ambiguous: many tiles will be empty or wrong depth.
+    const digRadius = this.dig.tileSize * 0.58
     let found = null
     let best = Infinity
-
-    for (const n of this.goldNodes) {
+    for (const n of this.targets) {
       if (n.revealed) continue
-      const d = Phaser.Math.Distance.Between(px, py, n.x, n.y)
-      if (d < best) {
-        best = d
+      const dxy = Phaser.Math.Distance.Between(px, py, n.x, n.y)
+      if (dxy > digRadius) continue
+
+      const nt = this.getTileAt(n.x, n.y)
+      if (nt.tx !== tx || nt.ty !== ty) continue
+
+      const depthHere = this.getDepthAtTile(tx, ty)
+      if (depthHere < (n.depth || 1)) continue
+
+      if (dxy < best) {
+        best = dxy
         found = n
       }
     }
 
-    if (found && best <= digRadius) {
-      found.revealed = true
-      found.node.setVisible(true)
-      found.ring.setVisible(true)
+    if (!found) return
 
-      this.foundNuggets.push(found)
+    found.revealed = true
+    found.node.setVisible(true)
+    found.ring.setVisible(true)
+
+    if (found.type === 'gold') {
+      const nuggetName = this.nuggetNameFrom(found)
+      found.displayName = nuggetName
+      found.iconDataUrl = this.makeGoldIconDataUrl(found)
+      this.foundGold.push(found)
       this.updateLeaderboardUI()
 
-      // Pause movement briefly on a successful dig (feel)
-      this.movementPausedUntilMs = Math.max(this.movementPausedUntilMs, this.time.now + 220)
-
-      const nuggetName = this.nuggetNameFrom(found)
-
-      // Satisfying reveal animation (cheap, happens rarely)
-      found.node.setScale(0.6)
-      found.ring.setScale(0.6)
-      found.node.setAlpha(0.0)
-      found.ring.setAlpha(0.0)
-
-      this.tweens.add({
-        targets: [found.node, found.ring],
-        alpha: { from: 0, to: 1 },
-        scale: { from: 0.6, to: 1.05 },
-        duration: 260,
-        ease: 'Sine.easeOut',
-        yoyo: true
-      })
-
-      // Short shake for rare+ finds
-      const rareShake = found.rarity.name === 'Rare' || found.rarity.name === 'Epic' || found.rarity.name === 'Legendary'
-      if (rareShake) {
-        const intensity = found.rarity.name === 'Legendary' ? 0.010 : found.rarity.name === 'Epic' ? 0.007 : 0.005
-        this.cameras.main.shake(140, intensity)
-      }
-
-      // Global-style announcement for very large nuggets
-      if (found.weightGrams >= 30) {
-        // Keep announcement in HTML for crispness
-        const hud = document.getElementById('hud')
-        if (hud) {
-          let banner = document.getElementById('hud-announce')
-          if (!banner) {
-            banner = document.createElement('div')
-            banner.id = 'hud-announce'
-            banner.style.position = 'fixed'
-            banner.style.left = '50%'
-            banner.style.top = '12%'
-            banner.style.transform = 'translateX(-50%)'
-            banner.style.pointerEvents = 'none'
-            banner.style.textAlign = 'center'
-            banner.style.fontFamily = 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif'
-            banner.style.fontSize = '22px'
-            banner.style.lineHeight = '1.15'
-            banner.style.color = '#ffe08a'
-            banner.style.textShadow = '0 2px 0 rgba(0,0,0,0.35)'
-            banner.style.opacity = '0'
-            banner.style.transition = 'opacity 180ms ease'
-            hud.appendChild(banner)
-          }
-
-          banner.textContent = `LEGENDARY STRIKE\n${nuggetName} • ${this.formatGrams(found.weightGrams)}`
-          banner.style.whiteSpace = 'pre'
-          banner.style.opacity = '1'
-          clearTimeout(this.announceTimeout)
-          this.announceTimeout = setTimeout(() => {
-            banner.style.opacity = '0'
-          }, 1400)
+      // If this is a legendary nugget, record it in the local museum board.
+      const record = this.maybeRecordLegendary(found)
+      if (record.isRecord) {
+        // Make the moment feel historic
+        if (this.encounter?.root) this.encounter.root.classList.add('historic')
+        this.recordSound()
+        if (this.recordFlash) {
+          this.recordFlash.setAlpha(0)
+          this.tweens.add({
+            targets: this.recordFlash,
+            alpha: { from: 0, to: 0.55 },
+            duration: 120,
+            yoyo: true,
+            ease: 'Sine.easeOut'
+          })
         }
       }
 
-      // Nugget popup (screen-space)
-      const label = `${nuggetName}\n${found.rarity.name} • ${this.formatGrams(found.weightGrams)} • $${found.value}`
-      const popup = this.add
-        .text(0, 0, label, {
-          fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-          fontSize: '18px',
-          color: found.rarity.color,
-          align: 'center'
-        })
-        .setScrollFactor(0)
-        .setResolution(Math.min(2, window.devicePixelRatio || 1))
+      const rareShake =
+        found.rarity.name === 'Rare' || found.rarity.name === 'Epic' || found.rarity.name === 'Legendary'
+      if (rareShake) {
+        const intensity =
+          found.rarity.name === 'Legendary' ? 0.010 : found.rarity.name === 'Epic' ? 0.007 : 0.005
+        this.cameras.main.shake(140, intensity)
+      }
 
-      popup.setPosition(this.scale.width / 2 - popup.width / 2, this.scale.height * 0.18)
-      popup.setPosition(Math.round(popup.x), Math.round(popup.y))
-
-      this.tweens.add({
-        targets: popup,
-        y: popup.y - 16,
-        alpha: 0,
-        duration: 900,
-        ease: 'Sine.easeOut',
-        onComplete: () => popup.destroy()
-      })
-
+      this.openEncounter(found, nuggetName)
     } else {
-      // Quiet "dig" feedback without cluttering the screen
-      const miss = this.add
-        .text(0, 0, '…', {
-          fontFamily: 'system-ui, -apple-system, Segoe UI, Roboto, sans-serif',
-          fontSize: '22px',
-          color: '#9b947f'
-        })
-        .setScrollFactor(0)
-        .setResolution(Math.min(2, window.devicePixelRatio || 1))
-
-      miss.setPosition(this.scale.width / 2 - miss.width / 2, this.scale.height * 0.18)
-      miss.setPosition(Math.round(miss.x), Math.round(miss.y))
-      this.tweens.add({
-        targets: miss,
-        alpha: 0,
-        duration: 500,
-        onComplete: () => miss.destroy()
-      })
+      found.displayName = found.junk.name
+      found.iconDataUrl = this.makeJunkIconDataUrl(found)
+      this.foundJunk.push(found)
+      this.openEncounter(found, found.displayName)
     }
+
+    if (this.bagOpen) this.renderBag()
+    this.refreshGoldLeftHud()
   }
 
   update() {
+    if (!this.player?.body || !this.keys) return
+
+    // Enable the Continue button once the linger delay passes
+    if (this.encounterOpen && this.encounter?.close) {
+      if (this.canDismissEncounter()) this.encounter.close.disabled = false
+    }
     const body = this.player.body
     const speed = 260
 
     let vx = 0
     let vy = 0
 
-    if (this.keys.A.isDown) vx -= 1
-    if (this.keys.D.isDown) vx += 1
-    if (this.keys.W.isDown) vy -= 1
-    if (this.keys.S.isDown) vy += 1
+    if (this.keys.A?.isDown) vx -= 1
+    if (this.keys.D?.isDown) vx += 1
+    if (this.keys.W?.isDown) vy -= 1
+    if (this.keys.S?.isDown) vy += 1
 
     // Normalize diagonal movement so it's not faster
     if (vx !== 0 && vy !== 0) {
@@ -702,70 +1814,110 @@ class MainScene extends Phaser.Scene {
       vy *= inv
     }
 
-    // Movement lock after successful dig
-    if (this.time.now < this.movementPausedUntilMs) {
+    // Freeze everything while any overlay is open
+    if (this.encounterOpen || this.bagOpen || this.legendaryOpen) {
+      body.setVelocity(0, 0)
+    } else if (this.time.now < this.movementPausedUntilMs) {
       body.setVelocity(0, 0)
     } else {
       body.setVelocity(vx * speed, vy * speed)
     }
 
-    // Only run detector distance checks every 200ms (5 times per second)
-    if (this.time.now >= this.nextDetectorUpdateAtMs) {
-      const nearest = this.nearestGoldDistance(this.player.x, this.player.y)
-      const detector = this.detectorValueFromDistance(nearest)
+    // Buried-target detector (gold + junk); refresh faster when the return is hot.
+    if (!this.encounterOpen && !this.bagOpen && !this.legendaryOpen && this.time.now >= this.nextDetectorUpdateAtMs) {
+      const buried = this.nearestBuriedTargetInfo(this.player.x, this.player.y)
+      const eff = this.effectiveBuriedDistance(buried)
+      const detector = this.detectorValueFromEffectiveDistance(eff)
+      const locked = this.buriedDetectorLocked(buried)
 
-      this.cachedNearest = nearest
+      this.cachedNearest = buried.distance
+      this.cachedEffectiveDist = eff
       this.cachedDetector = detector
-      this.cachedSignal = this.signalLabelFromDistance(nearest)
+      this.cachedDetectorLocked = locked
+      this.cachedBuriedMass = buried.mass
+      this.cachedDepthRemaining = buried.depthRemaining
+      this.cachedSameTileAsNearest = buried.sameTile
+      this.cachedSignal = this.signalLabelFromBuried(buried, eff, detector, locked)
 
-      const maxRange = 700
-      this.cachedCloseness = Phaser.Math.Clamp(1 - nearest / maxRange, 0, 1)
+      const maxRange = 880
+      this.cachedCloseness = Phaser.Math.Clamp(1 - eff / maxRange, 0, 1)
 
       this.hudSet('detector', String(detector))
       this.hudSet('signal', this.cachedSignal)
 
-      this.nextDetectorUpdateAtMs = this.time.now + 200
+      const fastRefresh = detector >= 52 || locked || (buried.sameTile && buried.depthRemaining <= 4)
+      this.nextDetectorUpdateAtMs = this.time.now + (fastRefresh ? 90 : 200)
     }
 
     // Subtle HTML pulse when close (no layout thrash: just opacity)
     const detEl = this.hud?.detector
     if (detEl) {
-      if (this.cachedDetector >= 75) {
-        const t = this.time.now * 0.014
-        const a = 0.85 + 0.15 * (0.5 + 0.5 * Math.sin(t))
+      const pulse = this.cachedDetectorLocked || this.cachedDetector >= 72
+      if (pulse) {
+        const rate = this.cachedDetectorLocked ? 0.022 : 0.014
+        const t = this.time.now * rate
+        const a = 0.78 + 0.22 * (0.5 + 0.5 * Math.sin(t))
+        detEl.style.opacity = String(a)
+      } else if (this.cachedDetector >= 48) {
+        const t = this.time.now * 0.011
+        const a = 0.88 + 0.12 * (0.5 + 0.5 * Math.sin(t))
         detEl.style.opacity = String(a)
       } else {
         detEl.style.opacity = '1'
       }
     }
 
-    // Beep rate + pitch based on distance to hidden gold
-    if (Number.isFinite(this.cachedNearest)) {
-      const closeness = this.cachedCloseness // 0..1
+    // Beep rate + pitch from effective distance, depth progress, and buried “mass” (gold or junk — stays ambiguous).
+    if (Number.isFinite(this.cachedEffectiveDist)) {
+      const closeness = this.cachedCloseness
+      const locked = this.cachedDetectorLocked
+      const mass = this.cachedBuriedMass || 0
+      const massNorm = Phaser.Math.Clamp(Math.log1p(mass) / Math.log1p(95), 0, 1)
 
-      // Faster beeps as you approach
-      const intervalMs = Phaser.Math.Linear(900, 120, closeness * closeness)
+      const vertPush =
+        this.cachedSameTileAsNearest && this.cachedDepthRemaining > 0
+          ? (1 - this.cachedDepthRemaining / this.dig.maxDepth) * 0.38
+          : 0
+      const intensity = Phaser.Math.Clamp(closeness * 1.05 + vertPush, 0, 1)
+      const massDrive = massNorm * Phaser.Math.Clamp(intensity * 1.25, 0, 1)
 
-      // Slight pitch rise when very close
-      const closeBoost = Phaser.Math.Clamp((closeness - 0.7) / 0.3, 0, 1)
-      const freq = Phaser.Math.Linear(420, 520, closeness) + closeBoost * 120
+      const exp = locked ? 2.15 : 1.72
+      const curve = Math.pow(intensity, exp)
+      let intervalMs = Phaser.Math.Linear(980, locked ? 48 : 68, curve)
+      intervalMs *= Phaser.Math.Linear(1, 0.58, massDrive)
+      if (locked) intervalMs *= 0.82
+
+      const closeBoost = Phaser.Math.Clamp((intensity - 0.62) / 0.38, 0, 1)
+      const massPitch = massDrive * (locked ? 95 : 72)
+      let freq = Phaser.Math.Linear(380, 560, intensity) + closeBoost * 140 + massPitch
 
       if (this.time.now >= this.nextBeepAtMs) {
-        this.beep(freq, 55)
-        this.lastBeepAtMs = this.time.now
-        this.nextBeepAtMs = this.time.now + intervalMs
+        if (locked) {
+          this.detectorBeepPhase = (this.detectorBeepPhase + 1) % 3
+          const ping = this.detectorBeepPhase === 0
+          const dur = ping ? 34 : 44
+          freq += ping ? 95 : -25
+          this.beep(freq, dur)
+          this.lastBeepAtMs = this.time.now
+          const gap = ping ? Math.min(intervalMs * 0.28, 95) : intervalMs
+          this.nextBeepAtMs = this.time.now + gap
+        } else {
+          this.beep(freq, 52)
+          this.lastBeepAtMs = this.time.now
+          this.nextBeepAtMs = this.time.now + intervalMs
+        }
       }
     }
 
-    // Tiny "thump" (no scaling): brighten briefly after a beep
-    if (detEl) {
-      if (this.cachedDetector >= 65) {
-        const dt = this.time.now - this.lastBeepAtMs
-        detEl.style.color = dt >= 0 && dt < 90 ? '#ffe08a' : '#d9d2b6'
-      } else {
-        detEl.style.color = '#d9d2b6'
-      }
-    }
+    // Keep detector number solid black (no color flashing)
+    if (detEl) detEl.style.color = '#0b0b0b'
+
+    // Very slow day/night tint cycle (subtle)
+    // Period ~ 6 minutes for a full cycle.
+    const cycleMs = 6 * 60 * 1000
+    const phase = ((this.time.now - this.dayNightStartMs) % cycleMs) / cycleMs
+    const night = 0.5 - 0.5 * Math.cos(phase * Math.PI * 2) // 0..1
+    this.dayNightOverlay?.setAlpha(0.02 + night * 0.14)
 
     // FPS counter update (4Hz)
     if (this.time.now >= this.nextFpsUpdateAtMs) {
@@ -774,17 +1926,48 @@ class MainScene extends Phaser.Scene {
       this.nextFpsUpdateAtMs = this.time.now + 250
     }
 
+    // Encounter close (Enter continues). Space stays reserved for digging only.
+    if (this.encounterOpen && this.keyEnter && Phaser.Input.Keyboard.JustDown(this.keyEnter)) {
+      this.closeEncounter()
+      return
+    }
+
     // Dig action
-    if (Phaser.Input.Keyboard.JustDown(this.digKey)) {
+    if (!this.encounterOpen && !this.bagOpen && this.digKey && Phaser.Input.Keyboard.JustDown(this.digKey)) {
       this.tryDig()
+    }
+
+    // Bag / Legendary panel hotkeys
+    if (this.keyB && Phaser.Input.Keyboard.JustDown(this.keyB)) {
+      this.toggleBag()
+      return
+    }
+    if (this.keyL && Phaser.Input.Keyboard.JustDown(this.keyL)) {
+      this.toggleLegendaryPanel()
+      return
+    }
+    if (this.keyEsc && Phaser.Input.Keyboard.JustDown(this.keyEsc)) {
+      if (this.encounterOpen) this.closeEncounter()
+      else if (this.bagOpen) this.closeBag()
+      else if (this.legendaryOpen) this.closeLegendaryPanel()
+      return
     }
   }
 }
 
+const viewW = () => Math.max(1, Math.floor(window.innerWidth))
+const viewH = () => Math.max(1, Math.floor(window.innerHeight))
+
 new Phaser.Game({
   type: Phaser.AUTO,
   parent: 'app',
-  backgroundColor: '#1f2418', // dark earthy background
+  backgroundColor: '#FFDE91', // ground
+  callbacks: {
+    postBoot(game) {
+      game.scale.refresh()
+    }
+  },
+  resolution: 1,
   render: {
     pixelArt: true,
     antialias: false,
@@ -797,10 +1980,11 @@ new Phaser.Game({
     }
   },
   scale: {
-    mode: Phaser.Scale.FIT,
-    autoCenter: Phaser.Scale.CENTER_BOTH,
-    width: 960,
-    height: 540
+    mode: Phaser.Scale.RESIZE,
+    autoCenter: Phaser.Scale.NO_CENTER,
+    expandParent: true,
+    width: viewW(),
+    height: viewH()
   },
   scene: MainScene
 })
