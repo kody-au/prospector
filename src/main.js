@@ -9,6 +9,15 @@ const BUSH_TEXTURE_KEYS = ['bush_001']
 /** World tree sprite (`tree-001.png`). Bushes use `bush_001` only — different asset and code paths. */
 const TREE_SPRITE_KEY = 'tree_001'
 
+/** World-space layers: keep below any Y-sorted actor (Math.floor(y) can reach ~8k). */
+const DEPTH_TERRAIN = -20000
+const DEPTH_HOLES = -19000
+const DEPTH_DIG_PARTICLES = -18900
+/** Above all world Y depths; revealed markers stay on top of actors. */
+const DEPTH_REVEALED_FIND = 50000
+
+const BUSH_ANCHOR_Y = 0.9
+
 const BUSH_CHROMA_RGB = [
   [255, 222, 145], // #FFDE91
   [245, 212, 135], // #F5D487
@@ -27,6 +36,16 @@ class MainScene extends Phaser.Scene {
       this.worldSeed = data.worldSeed
     } else {
       this.worldSeed = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`
+    }
+
+    const wg = data?.worldGen
+    const gGold = Math.round(Number(wg?.goldAmount))
+    const gEpic = Number(wg?.epicChanceMul)
+    const gLeg = Number(wg?.legendaryChanceMul)
+    this.worldGen = {
+      goldAmount: Number.isFinite(gGold) ? Phaser.Math.Clamp(gGold, 8, 50) : 27,
+      epicChanceMul: Number.isFinite(gEpic) ? Phaser.Math.Clamp(gEpic, 0, 2) : 1,
+      legendaryChanceMul: Number.isFinite(gLeg) ? Phaser.Math.Clamp(gLeg, 0, 2) : 1
     }
   }
 
@@ -87,19 +106,20 @@ class MainScene extends Phaser.Scene {
     this.physics.world.setBounds(0, 0, worldWidth, worldHeight)
     this.cameras.main.setBounds(0, 0, worldWidth, worldHeight)
 
-    // Bake terrain + props into a coarse grid of static textures (fast at runtime).
+    // Bake terrain (sand only). Bushes/trees are separate sprites (Y-sorted with player).
     const props = this.generatePropsData(worldWidth, worldHeight)
     const spawnCx = worldWidth * 0.5
     const spawnCy = worldHeight * 0.5
     this.ensureNearPlayerTree(props, spawnCx, spawnCy, worldWidth, worldHeight)
-    this.buildBakedBackground(worldWidth, worldHeight, props)
+    this.buildBakedBackground(worldWidth, worldHeight)
 
     // Excavation (tile-based digging) — must exist before spawning targets (depth rolls use maxDepth).
     // Each Space press deepens the current tile by 1 layer.
     this.dig = {
       tileSize: 50,
-      maxDepth: 10,
-      depthScalePx: 70, // vertical "distance" per depth layer for detector
+      maxDepth: 50,
+      // ~same max vertical signal as old 10×70 when depths go to 50
+      depthScalePx: 14,
       depthByTile: new Map(), // key "tx,ty" -> depth int
       holes: new Map() // key "tx,ty" -> Image
     }
@@ -108,7 +128,7 @@ class MainScene extends Phaser.Scene {
 
     // Hidden targets (gold + junk). Detector will lead to either.
     this.targets = this.spawnHiddenTargets(worldWidth, worldHeight, {
-      gold: 27,
+      gold: this.worldGen.goldAmount,
       junk: 24
     })
     this.foundGold = []
@@ -126,7 +146,9 @@ class MainScene extends Phaser.Scene {
     this.player.body.setSize(18, 12)
     this.player.body.setOffset((dispW - 18) / 2, dispH - 12 - 3)
     this.player.body.setCollideWorldBounds(true)
-    this.player.setDepth(2)
+
+    this.spawnFloraSprites(props)
+    this.depthObjects = [this.player, ...this.floraSprites]
 
     // Brief movement lock after successful digs (game feel)
     this.movementPausedUntilMs = 0
@@ -151,8 +173,7 @@ class MainScene extends Phaser.Scene {
       help: document.getElementById('hud-help'),
       leaderboard: document.getElementById('hud-leaderboard'),
       fps: document.getElementById('hud-fps'),
-      bagBtn: document.getElementById('hud-bag'),
-      legendaryBtn: document.getElementById('hud-legendary')
+      bagBtn: document.getElementById('hud-bag')
     }
 
     // Nugget encounter overlay (Pokémon-inspired)
@@ -160,6 +181,7 @@ class MainScene extends Phaser.Scene {
       root: document.getElementById('encounter'),
       canvas: document.getElementById('encounter-canvas'),
       name: document.getElementById('encounter-name'),
+      callout: document.getElementById('encounter-callout'),
       weight: document.getElementById('encounter-weight'),
       rarity: document.getElementById('encounter-rarity'),
       value: document.getElementById('encounter-value'),
@@ -195,54 +217,68 @@ class MainScene extends Phaser.Scene {
       this.bag.close.addEventListener('click', () => this.closeBag())
     }
 
-    // Legendary Finds archive (local persistent leaderboard)
-    this.legendary = {
-      root: document.getElementById('legendary-panel'),
-      rows: document.getElementById('legendary-rows'),
-      close: document.getElementById('legendary-close')
-    }
-    this.legendaryOpen = false
-    this.legendaryBoard = this.loadLegendaryBoard()
-    this.renderLegendaryBoard()
-
-    if (this.hud.legendaryBtn) {
-      this.hud.legendaryBtn.addEventListener('click', () => this.toggleLegendaryPanel())
-    }
-    if (this.legendary.close) {
-      this.legendary.close.addEventListener('click', () => this.closeLegendaryPanel())
-    }
-
     const seedBtn = document.getElementById('hud-seed')
     if (seedBtn) {
       this._onSeedClick = () => {
         if (this.encounterOpen) this.closeEncounter()
         if (this.bagOpen) this.closeBag()
-        if (this.legendaryOpen) this.closeLegendaryPanel()
-        this.scene.restart({ worldSeed: `${Date.now()}-${Math.random().toString(36).slice(2, 11)}` })
+        const elGold = document.getElementById('gen-gold')
+        const elEpic = document.getElementById('gen-epic')
+        const elLeg = document.getElementById('gen-legendary')
+        const goldAmount = elGold
+          ? Phaser.Math.Clamp(Math.round(Number(elGold.value)), 8, 50)
+          : this.worldGen.goldAmount
+        const epicChanceMul = elEpic
+          ? Phaser.Math.Clamp(Number(elEpic.value) / 100, 0, 2)
+          : this.worldGen.epicChanceMul
+        const legendaryChanceMul = elLeg
+          ? Phaser.Math.Clamp(Number(elLeg.value) / 100, 0, 2)
+          : this.worldGen.legendaryChanceMul
+        this.scene.restart({
+          worldSeed: `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
+          worldGen: { goldAmount, epicChanceMul, legendaryChanceMul }
+        })
       }
       seedBtn.addEventListener('click', this._onSeedClick)
       this.events.once('shutdown', () => seedBtn.removeEventListener('click', this._onSeedClick))
     }
 
-    // Screen effect for historic finds (created once, reused)
-    this.recordFlash = this.add.rectangle(0, 0, this.scale.width, this.scale.height, 0xffffff, 0)
-    this.recordFlash.setOrigin(0, 0)
-    this.recordFlash.setScrollFactor(0)
-    this.recordFlash.setDepth(6000)
-    this.recordFlash.setBlendMode(Phaser.BlendModes.SCREEN)
-
-    // Resize: keep record flash fullscreen (restarts were stacking listeners).
-    this._onResizeOverlays = () => {
-      this.recordFlash?.setSize(this.scale.width, this.scale.height)
+    this._worldGenInputCleanups = []
+    const bindGenDisplay = (rangeId, valId, format) => {
+      const rangeEl = document.getElementById(rangeId)
+      const valEl = document.getElementById(valId)
+      if (!rangeEl || !valEl) return
+      const onInput = () => {
+        valEl.textContent = format(rangeEl)
+      }
+      onInput()
+      rangeEl.addEventListener('input', onInput)
+      this._worldGenInputCleanups.push(() => rangeEl.removeEventListener('input', onInput))
     }
-    this.scale.on('resize', this._onResizeOverlays)
+    bindGenDisplay('gen-gold', 'gen-gold-val', (el) => String(el.value))
+    bindGenDisplay('gen-epic', 'gen-epic-val', (el) => `${el.value}%`)
+    bindGenDisplay('gen-legendary', 'gen-legendary-val', (el) => `${el.value}%`)
+
+    const syncSlidersFromWorldGen = () => {
+      const g = this.worldGen
+      const gg = document.getElementById('gen-gold')
+      const ge = document.getElementById('gen-epic')
+      const gl = document.getElementById('gen-legendary')
+      if (gg) gg.value = String(g.goldAmount)
+      if (ge) ge.value = String(Math.round(g.epicChanceMul * 100))
+      if (gl) gl.value = String(Math.round(g.legendaryChanceMul * 100))
+      ;[gg, ge, gl].forEach((el) => el?.dispatchEvent(new Event('input', { bubbles: true })))
+    }
+    syncSlidersFromWorldGen()
     this.events.once('shutdown', () => {
-      this.scale.off('resize', this._onResizeOverlays)
+      for (const fn of this._worldGenInputCleanups) fn()
+      this._worldGenInputCleanups = []
     })
 
     // Simple procedural beep (no external audio files)
     this.nextBeepAtMs = 0
     this.lastBeepAtMs = -Infinity
+    this.detectorBeepSuppressed = false
     this.audioCtx = null
     this.audioEnabled = false
     this.armAudioOnFirstGesture()
@@ -273,7 +309,6 @@ class MainScene extends Phaser.Scene {
 
     // Cache keys (avoid creating them in update)
     this.keyB = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.B)
-    this.keyL = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.L)
     this.keyEsc = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ESC)
     this.keyEnter = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.ENTER)
 
@@ -316,7 +351,7 @@ class MainScene extends Phaser.Scene {
     } else {
       hole.setTexture(texKey)
     }
-    hole.setDepth(-900) // above baked background, below player / UI world
+    hole.setDepth(DEPTH_HOLES)
   }
 
   createHoleTextures() {
@@ -335,7 +370,8 @@ class MainScene extends Phaser.Scene {
 
       const cx = size / 2
       const cy = size / 2
-      const r = 14 + d * 0.92
+      const depthVis = 13 + 11.8 * (1 - Math.exp(-d / 8.6))
+      const r = Math.min(22, depthVis)
       const inner = r * 0.58
       const tilt = 0.08
 
@@ -349,7 +385,7 @@ class MainScene extends Phaser.Scene {
       ctx.ellipse(cx, cy, r * 1.04, r * 0.9, tilt, 0, Math.PI * 2)
       ctx.fill()
 
-      const darkness = Math.min(0.68, 0.2 + d * 0.042)
+      const darkness = Math.min(0.78, 0.16 + d * 0.0125)
       const bedGrad = ctx.createRadialGradient(cx, cy - 2, inner * 0.06, cx, cy, inner * 1.1)
       bedGrad.addColorStop(0, `rgba(48, 46, 38, ${darkness * 0.48})`)
       bedGrad.addColorStop(0.58, `rgba(18, 20, 16, ${darkness})`)
@@ -359,13 +395,13 @@ class MainScene extends Phaser.Scene {
       ctx.ellipse(cx, cy + 0.5, inner * 1.1, inner * 0.86, tilt, 0, Math.PI * 2)
       ctx.fill()
 
-      ctx.globalAlpha = 0.35 + d * 0.04
+      ctx.globalAlpha = Math.min(0.85, 0.32 + d * 0.0085)
       ctx.fillStyle = '#4a4336'
       ctx.beginPath()
       ctx.ellipse(cx, cy + 2, inner * 0.52, inner * 0.32, tilt, 0, Math.PI * 2)
       ctx.fill()
 
-      ctx.globalAlpha = 0.12 + d * 0.012
+      ctx.globalAlpha = Math.min(0.62, 0.11 + d * 0.007)
       ctx.fillStyle = '#c4b090'
       ctx.beginPath()
       ctx.ellipse(cx - 3, cy - 4, inner * 0.38, inner * 0.2, tilt, 0, Math.PI * 2)
@@ -395,7 +431,7 @@ class MainScene extends Phaser.Scene {
       scale: { start: 0.9, end: 0.0 },
       alpha: { start: 0.55, end: 0.0 }
     })
-    this.dirtParticles.setDepth(2000)
+    this.dirtParticles.setDepth(DEPTH_DIG_PARTICLES)
   }
 
   hudSet(key, value) {
@@ -412,6 +448,46 @@ class MainScene extends Phaser.Scene {
     }
     const label = sum <= 0 ? '0g' : this.formatGrams(sum)
     this.hudSet('goldLeft', label)
+    this.refreshMapContentsSummary()
+  }
+
+  /** Buried targets only (no positions); updates with digs and new seeds. */
+  refreshMapContentsSummary() {
+    const el = document.getElementById('hud-map-summary')
+    if (!el || !this.targets) return
+
+    const goldOrder = ['Legendary', 'Epic', 'Rare', 'Uncommon', 'Common']
+    const goldBy = Object.fromEntries(goldOrder.map((k) => [k, 0]))
+    let junk = 0
+
+    for (const t of this.targets) {
+      if (t.revealed) continue
+      if (t.type === 'junk') junk++
+      else if (t.type === 'gold') {
+        const name = t.rarity?.name || 'Common'
+        if (goldBy[name] !== undefined) goldBy[name]++
+        else goldBy.Common++
+      }
+    }
+
+    const rows = []
+    for (const tier of goldOrder) {
+      const n = goldBy[tier]
+      if (n > 0) rows.push({ n, label: `${tier} gold` })
+    }
+    if (junk > 0) rows.push({ n: junk, label: 'Junk' })
+
+    if (rows.length === 0) {
+      el.innerHTML = '<div class="map-summary-empty">Nothing left buried</div>'
+      return
+    }
+
+    el.innerHTML = rows
+      .map(
+        ({ n, label }) =>
+          `<div class="map-summary-row"><span class="mul">${n}×</span><span>${this.escapeHtml(label)}</span></div>`
+      )
+      .join('')
   }
 
   toggleBag() {
@@ -483,99 +559,35 @@ class MainScene extends Phaser.Scene {
       .replaceAll("'", '&#039;')
   }
 
-  loadLegendaryBoard() {
-    try {
-      const raw = localStorage.getItem('prospector_legendary_board_v1')
-      if (!raw) return []
-      const parsed = JSON.parse(raw)
-      return Array.isArray(parsed) ? parsed : []
-    } catch {
-      return []
+  /** Extra copy + styling for exceptionally heavy gold (rarity labels unchanged). */
+  goldMassCallout(found) {
+    if (found.type !== 'gold') return null
+    const w = found.weightGrams || 0
+    if (w >= 340) {
+      return {
+        cls: 'mass-mythic',
+        line: 'A find for the ages',
+        sub: 'The ground yields a mass that silences argument.',
+        delay: 2600
+      }
     }
-  }
-
-  saveLegendaryBoard() {
-    try {
-      localStorage.setItem('prospector_legendary_board_v1', JSON.stringify(this.legendaryBoard))
-    } catch {
-      // ignore
+    if (w >= 155) {
+      return {
+        cls: 'mass-colossal',
+        line: 'Bedrock-scale pay',
+        sub: 'Your detector earned a story worth retelling.',
+        delay: 1700
+      }
     }
-  }
-
-  toggleLegendaryPanel() {
-    if (this.legendaryOpen) this.closeLegendaryPanel()
-    else this.openLegendaryPanel()
-  }
-
-  openLegendaryPanel() {
-    if (!this.legendary?.root) return
-    this.legendaryOpen = true
-    this.movementPausedUntilMs = Number.POSITIVE_INFINITY
-    this.renderLegendaryBoard()
-    this.legendary.root.setAttribute('aria-hidden', 'false')
-  }
-
-  closeLegendaryPanel() {
-    if (!this.legendary?.root) return
-    if (!this.legendaryOpen) return
-    this.legendaryOpen = false
-    this.legendary.root.setAttribute('aria-hidden', 'true')
-    this.movementPausedUntilMs = this.time.now + 120
-  }
-
-  renderLegendaryBoard() {
-    if (!this.legendary?.rows) return
-    const rows = [...(this.legendaryBoard || [])].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 25)
-
-    if (rows.length === 0) {
-      this.legendary.rows.innerHTML =
-        `<tr><td colspan="6" style="padding: 12px 8px;">No legendary finds yet.</td></tr>`
-      return
+    if (w >= 78) {
+      return {
+        cls: 'mass-grand',
+        line: 'Remarkable strike',
+        sub: 'Rare weight — the creek will talk about this one.',
+        delay: 950
+      }
     }
-
-    this.legendary.rows.innerHTML = rows
-      .map((r, i) => {
-        const name = this.escapeHtml(r.name)
-        const rarity = this.escapeHtml(r.rarity)
-        const date = this.escapeHtml(r.date)
-        const weight = this.escapeHtml(this.formatGrams(r.weightGrams))
-        const value = this.escapeHtml(String(r.value))
-        return `
-          <tr>
-            <td class="mono">${i + 1}</td>
-            <td>${name}</td>
-            <td class="mono">${weight}</td>
-            <td>${rarity}</td>
-            <td class="mono">$${value}</td>
-            <td class="mono">${date}</td>
-          </tr>
-        `
-      })
-      .join('')
-  }
-
-  maybeRecordLegendary(found) {
-    // Track biggest LEGENDARY nuggets ever found (locally).
-    if (found.type !== 'gold') return { isRecord: false, rank: null }
-    if (found.rarity?.name !== 'Legendary') return { isRecord: false, rank: null }
-
-    const entry = {
-      name: found.displayName || 'Legendary Find',
-      weightGrams: Number(found.weightGrams || 0),
-      rarity: found.rarity?.name || 'Legendary',
-      value: Number(found.value || 0),
-      date: new Date().toISOString().slice(0, 10)
-    }
-
-    this.legendaryBoard = [...(this.legendaryBoard || []), entry].sort((a, b) => b.weightGrams - a.weightGrams).slice(0, 50)
-    this.saveLegendaryBoard()
-    this.renderLegendaryBoard()
-
-    const rank = this.legendaryBoard.findIndex(
-      (e) => e.name === entry.name && e.weightGrams === entry.weightGrams && e.date === entry.date
-    )
-
-    return { isRecord: rank >= 0 && rank < 10, rank }
+    return null
   }
 
   openEncounter(found, nuggetName) {
@@ -583,10 +595,11 @@ class MainScene extends Phaser.Scene {
 
     this.encounterOpen = true
     this.movementPausedUntilMs = Number.POSITIVE_INFINITY
+    this.playDiscoverySound(found)
 
     // Delay before the popup can be dismissed (rare/legendary linger longer)
     const rarity = found.rarity?.name || 'Common'
-    const delayMs =
+    let delayMs =
       rarity === 'Legendary'
         ? 1700
         : rarity === 'Epic'
@@ -594,6 +607,12 @@ class MainScene extends Phaser.Scene {
           : rarity === 'Rare'
             ? 1200
             : 800
+
+    const root = this.encounter.root
+    root.classList.remove('rare', 'legendary', 'historic', 'mass-grand', 'mass-colossal', 'mass-mythic')
+
+    const mass = this.goldMassCallout(found)
+    if (mass) delayMs += mass.delay
     this.encounterCanDismissAtMs = this.time.now + delayMs
     if (this.encounter.close) this.encounter.close.disabled = true
 
@@ -603,9 +622,25 @@ class MainScene extends Phaser.Scene {
     if (this.encounter.rarity) this.encounter.rarity.textContent = found.rarity.name
     if (this.encounter.value) this.encounter.value.textContent = `$${found.value}`
 
+    const co = this.encounter.callout
+    if (co) {
+      co.innerHTML = ''
+      if (mass) {
+        const line = document.createElement('div')
+        line.className = 'callout-line'
+        line.textContent = mass.line
+        const sub = document.createElement('div')
+        sub.className = 'callout-sub'
+        sub.textContent = mass.sub
+        co.append(line, sub)
+        co.hidden = false
+        root.classList.add(mass.cls)
+      } else {
+        co.hidden = true
+      }
+    }
+
     // Rare drama class
-    const root = this.encounter.root
-    root.classList.remove('rare', 'legendary', 'historic')
     if (found.rarity.name === 'Rare' || found.rarity.name === 'Epic') root.classList.add('rare')
     if (found.rarity.name === 'Legendary') root.classList.add('legendary')
 
@@ -804,7 +839,13 @@ class MainScene extends Phaser.Scene {
 
     this.encounterOpen = false
     this.encounter.root.setAttribute('aria-hidden', 'true')
+    this.encounter.root.classList.remove('rare', 'legendary', 'historic', 'mass-grand', 'mass-colossal', 'mass-mythic')
+    if (this.encounter.callout) {
+      this.encounter.callout.innerHTML = ''
+      this.encounter.callout.hidden = true
+    }
     this.movementPausedUntilMs = this.time.now + 120
+    this.releaseDetectorBeeps()
   }
 
   renderNuggetArt(canvas, found) {
@@ -829,7 +870,7 @@ class MainScene extends Phaser.Scene {
     // Nugget blob made from a jittered polygon
     const cx = w / 2
     const cy = h / 2
-    const baseR = 34 + Math.min(26, Math.sqrt(found.weightGrams) * 4)
+    const baseR = 34 + Math.min(52, Math.sqrt(found.weightGrams) * 4)
     const spikes = 14
 
     const points = []
@@ -952,6 +993,7 @@ class MainScene extends Phaser.Scene {
 
   beep(frequencyHz, durationMs = 55) {
     if (!this.audioEnabled || !this.audioCtx) return
+    if (this.detectorBeepSuppressed) return
 
     // If the context is suspended, try to resume on next beep.
     if (this.audioCtx.state === 'suspended') {
@@ -980,31 +1022,191 @@ class MainScene extends Phaser.Scene {
     osc.stop(t1)
   }
 
-  recordSound() {
-    // A short "museum bell" shimmer (no external files)
+  suppressDetectorBeeps() {
+    this.detectorBeepSuppressed = true
+    this.nextBeepAtMs = Number.POSITIVE_INFINITY
+  }
+
+  releaseDetectorBeeps() {
+    this.detectorBeepSuppressed = false
+    this.nextBeepAtMs = 0
+  }
+
+  playDiscoverySound(found) {
     if (!this.audioEnabled || !this.audioCtx) return
+    if (this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {})
+    }
     if (this.audioCtx.state === 'suspended') return
 
-    const t0 = this.audioCtx.currentTime
-    const out = this.audioCtx.destination
-
-    const play = (freq, gain, delay) => {
-      const osc = this.audioCtx.createOscillator()
-      const g = this.audioCtx.createGain()
-      osc.type = 'sine'
-      osc.frequency.setValueAtTime(freq, t0 + delay)
-      g.gain.setValueAtTime(0.0001, t0 + delay)
-      g.gain.exponentialRampToValueAtTime(gain, t0 + delay + 0.01)
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + delay + 0.55)
-      osc.connect(g)
-      g.connect(out)
-      osc.start(t0 + delay)
-      osc.stop(t0 + delay + 0.6)
+    if (found.type === 'junk') {
+      this._playDiscoveryJunk()
+      return
     }
+    const name = found.rarity?.name || 'Common'
+    if (name === 'Legendary') this._playDiscoveryLegendary()
+    else if (name === 'Epic' || name === 'Rare') this._playDiscoveryRare()
+    else this._playDiscoveryCommon()
+  }
 
-    play(659.25, 0.035, 0.0)
-    play(880.0, 0.028, 0.03)
-    play(1174.66, 0.018, 0.07)
+  _discoveryMasterGain(peak = 0.14) {
+    const g = this.audioCtx.createGain()
+    g.gain.value = peak
+    g.connect(this.audioCtx.destination)
+    return g
+  }
+
+  /** Warm two-tone “strike” — Common / Uncommon gold. */
+  _playDiscoveryCommon() {
+    const t0 = this.audioCtx.currentTime
+    const master = this._discoveryMasterGain(0.11)
+    const lp = this.audioCtx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.value = 2400
+    lp.Q.value = 0.7
+    lp.connect(master)
+
+    const tone = (freq, delay, dur, type = 'triangle') => {
+      const o = this.audioCtx.createOscillator()
+      o.type = type
+      const g = this.audioCtx.createGain()
+      const t = t0 + delay
+      o.frequency.setValueAtTime(freq, t)
+      g.gain.setValueAtTime(0.0001, t)
+      g.gain.exponentialRampToValueAtTime(0.055, t + 0.014)
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
+      o.connect(g)
+      g.connect(lp)
+      o.start(t)
+      o.stop(t + dur + 0.02)
+    }
+    tone(349.23, 0, 0.09) // F4
+    tone(523.25, 0.08, 0.12) // C5
+  }
+
+  /** Brighter rising motif — Rare / Epic gold. */
+  _playDiscoveryRare() {
+    const t0 = this.audioCtx.currentTime
+    const master = this._discoveryMasterGain(0.13)
+    const lp = this.audioCtx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.setValueAtTime(900, t0)
+    lp.frequency.exponentialRampToValueAtTime(5200, t0 + 0.22)
+    lp.Q.value = 0.6
+    lp.connect(master)
+
+    const freqs = [392, 493.88, 587.33, 698.46]
+    freqs.forEach((f, i) => {
+      const o = this.audioCtx.createOscillator()
+      o.type = 'sine'
+      const g = this.audioCtx.createGain()
+      const t = t0 + i * 0.055
+      o.frequency.setValueAtTime(f, t)
+      g.gain.setValueAtTime(0.0001, t)
+      g.gain.exponentialRampToValueAtTime(0.05, t + 0.02)
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16)
+      o.connect(g)
+      g.connect(lp)
+      o.start(t)
+      o.stop(t + 0.2)
+    })
+  }
+
+  /** Broad chord + shimmer — Legendary gold. */
+  _playDiscoveryLegendary() {
+    const t0 = this.audioCtx.currentTime
+    const master = this._discoveryMasterGain(0.16)
+    const lp = this.audioCtx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.value = 6200
+    lp.Q.value = 0.45
+    lp.connect(master)
+
+    const chord = [261.63, 329.63, 392, 523.25]
+    chord.forEach((f, i) => {
+      const o = this.audioCtx.createOscillator()
+      o.type = 'sine'
+      const g = this.audioCtx.createGain()
+      const t = t0 + i * 0.028
+      o.frequency.setValueAtTime(f, t)
+      g.gain.setValueAtTime(0.0001, t)
+      g.gain.exponentialRampToValueAtTime(0.042, t + 0.035)
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55)
+      o.connect(g)
+      g.connect(lp)
+      o.start(t)
+      o.stop(t + 0.65)
+    })
+
+    const sh = this.audioCtx.createOscillator()
+    sh.type = 'sine'
+    const sg = this.audioCtx.createGain()
+    sh.frequency.setValueAtTime(1760, t0 + 0.08)
+    sh.frequency.exponentialRampToValueAtTime(3520, t0 + 0.28)
+    sg.gain.setValueAtTime(0.0001, t0 + 0.08)
+    sg.gain.exponentialRampToValueAtTime(0.028, t0 + 0.12)
+    sg.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.42)
+    sh.connect(sg)
+    sg.connect(lp)
+    sh.start(t0 + 0.08)
+    sh.stop(t0 + 0.45)
+
+    const nbuf = this.audioCtx.createBuffer(1, this.audioCtx.sampleRate * 0.15, this.audioCtx.sampleRate)
+    const nd = nbuf.getChannelData(0)
+    for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * 0.35
+    const ns = this.audioCtx.createBufferSource()
+    ns.buffer = nbuf
+    const nf = this.audioCtx.createBiquadFilter()
+    nf.type = 'bandpass'
+    nf.frequency.value = 2200
+    nf.Q.value = 0.85
+    const ng = this.audioCtx.createGain()
+    ng.gain.setValueAtTime(0.0001, t0 + 0.05)
+    ng.gain.exponentialRampToValueAtTime(0.022, t0 + 0.08)
+    ng.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22)
+    ns.connect(nf)
+    nf.connect(ng)
+    ng.connect(lp)
+    ns.start(t0 + 0.05)
+    ns.stop(t0 + 0.24)
+  }
+
+  /** Dry thud + dull glint — junk. */
+  _playDiscoveryJunk() {
+    const t0 = this.audioCtx.currentTime
+    const master = this._discoveryMasterGain(0.12)
+
+    const o = this.audioCtx.createOscillator()
+    o.type = 'square'
+    const og = this.audioCtx.createGain()
+    o.frequency.setValueAtTime(62, t0)
+    o.frequency.exponentialRampToValueAtTime(38, t0 + 0.11)
+    og.gain.setValueAtTime(0.0001, t0)
+    og.gain.exponentialRampToValueAtTime(0.05, t0 + 0.018)
+    og.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.12)
+    o.connect(og)
+    og.connect(master)
+    o.start(t0)
+    o.stop(t0 + 0.14)
+
+    const nbuf = this.audioCtx.createBuffer(1, this.audioCtx.sampleRate * 0.06, this.audioCtx.sampleRate)
+    const nd = nbuf.getChannelData(0)
+    for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * 0.4
+    const ns = this.audioCtx.createBufferSource()
+    ns.buffer = nbuf
+    const nf = this.audioCtx.createBiquadFilter()
+    nf.type = 'bandpass'
+    nf.frequency.value = 640
+    nf.Q.value = 1.1
+    const ng = this.audioCtx.createGain()
+    ng.gain.setValueAtTime(0.0001, t0 + 0.04)
+    ng.gain.exponentialRampToValueAtTime(0.035, t0 + 0.055)
+    ng.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.1)
+    ns.connect(nf)
+    nf.connect(ng)
+    ng.connect(master)
+    ns.start(t0 + 0.04)
+    ns.stop(t0 + 0.11)
   }
 
   digSound() {
@@ -1056,7 +1258,7 @@ class MainScene extends Phaser.Scene {
     noise.stop(t0 + 0.08)
   }
 
-  buildBakedBackground(worldWidth, worldHeight, props) {
+  buildBakedBackground(worldWidth, worldHeight) {
     const tileSize = 1024
     const cols = Math.ceil(worldWidth / tileSize)
     const rows = Math.ceil(worldHeight / tileSize)
@@ -1083,16 +1285,77 @@ class MainScene extends Phaser.Scene {
         const h = Math.min(tileSize, worldHeight - y0)
 
         const key = `bg_${tx}_${ty}`
-        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h, props))
+        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h))
 
         const img = this.add.image(x0, y0, key).setOrigin(0, 0)
-        img.setDepth(-1000)
+        img.setDepth(DEPTH_TERRAIN)
         this.backgroundTiles.add(img)
       }
     }
   }
 
-  renderBackgroundTileToCanvas(key, x0, y0, w, h, props) {
+  displayHeightForTextureWidth(textureKey, targetW) {
+    if (!this.textures.exists(textureKey)) return 0
+    const tex = this.textures.get(textureKey)
+    const fr = tex.get()
+    const iw = fr.width
+    const ih = fr.height
+    if (!iw || !ih) return 0
+    return (targetW / iw) * ih
+  }
+
+  /** Bushes + trees as world sprites (depth synced each frame with the player). */
+  spawnFloraSprites(props) {
+    if (this.floraSprites) {
+      for (const s of this.floraSprites) s.destroy()
+    }
+    this.floraSprites = []
+
+    for (const b of props.bushes || []) {
+      if (!this.textures.exists('bush_001')) continue
+      const dh = this.displayHeightForTextureWidth('bush_001', b.w)
+      if (!dh) continue
+      const img = this.add
+        .image(b.x, b.y, 'bush_001')
+        .setOrigin(0.5, BUSH_ANCHOR_Y)
+        .setDisplaySize(b.w, dh)
+      this.floraSprites.push(img)
+    }
+
+    if (this.textures.exists(TREE_SPRITE_KEY)) {
+      for (const t of props.trees || []) {
+        if (!t || typeof t.x !== 'number' || typeof t.y !== 'number' || typeof t.w !== 'number') continue
+        const dh = this.displayHeightForTextureWidth(TREE_SPRITE_KEY, t.w)
+        if (!dh) continue
+        const img = this.add
+          .image(t.x, t.y, TREE_SPRITE_KEY)
+          .setOrigin(0.5, 1)
+          .setDisplaySize(t.w, dh)
+        this.floraSprites.push(img)
+      }
+    }
+  }
+
+  /**
+   * Depth from world Y at sprite feet (bottom edge): `y + displayHeight * (1 - originY)`.
+   * Player default origin (0.5, 0.5) → `y + displayHeight * 0.5`; trees/bushes use their set origins.
+   */
+  ySortDepthValue(obj) {
+    const h = obj.displayHeight || 0
+    const oy = typeof obj.originY === 'number' ? obj.originY : 0.5
+    const feetY = obj.y + h * (1 - oy)
+    return Math.floor(feetY)
+  }
+
+  syncDepthObjects() {
+    if (!this.depthObjects) return
+    for (const o of this.depthObjects) {
+      if (!o || !o.active) continue
+      o.setDepth(this.ySortDepthValue(o))
+    }
+  }
+
+  renderBackgroundTileToCanvas(key, x0, y0, w, h) {
     const ground = '#FFDE91'
 
     const canvas = document.createElement('canvas')
@@ -1103,7 +1366,6 @@ class MainScene extends Phaser.Scene {
     ctx.fillStyle = ground
     ctx.fillRect(0, 0, w, h)
 
-    this.drawPropsOnTile(ctx, props, x0, y0, w, h)
     return canvas
   }
 
@@ -1151,7 +1413,7 @@ class MainScene extends Phaser.Scene {
   }
 
   /**
-   * Appends one `tree-001` spot to `props.trees` (baked in `drawPropsOnTile`) near `(px, py)`.
+   * Appends one `tree-001` spot to `props.trees` (spawned as a sprite) near `(px, py)`.
    * Does not touch `props.bushes` / `bush_001`.
    */
   ensureNearPlayerTree(props, px, py, worldWidth, worldHeight) {
@@ -1168,49 +1430,121 @@ class MainScene extends Phaser.Scene {
     trees.push({ x: treeX, y: treeY, w })
   }
 
-  drawBakedPropImage(ctx, textureKey, wx, wy, x0, y0, w, h, targetW, anchorY = 0.82, smoothing = true) {
-    if (!this.textures.exists(textureKey)) return
-    const tex = this.textures.get(textureKey)
-    const img = tex.getSourceImage()
-    let iw = img.naturalWidth || img.width
-    let ih = img.naturalHeight || img.height
-    if (!iw || !ih) {
-      const fr = tex.get()
-      iw = fr.width
-      ih = fr.height
+  createBuriedGoldPiece(rng, x, y, clusterMode, weightGrams) {
+    const rarity = this.rarityFromWeight(weightGrams)
+    const value = this.valueFromWeight(weightGrams, rarity)
+    let depth = this.rollGoldDepthLayers(rng, weightGrams, rarity)
+    if (clusterMode === 'shallow' && rng.frac() < 0.74) {
+      depth = Math.min(depth, rng.integerInRange(2, 7))
+    } else if (clusterMode === 'deep' && rng.frac() < 0.65) {
+      depth = Math.max(depth, rng.integerInRange(7, 16))
     }
-    if (!iw || !ih) return
-    const th = (targetW / iw) * ih
-    const dx = wx - x0 - targetW * 0.5
-    const dy = wy - y0 - th * anchorY
-    const pad = 140
-    if (dx > w + pad || dy > h + pad || dx + targetW < -pad || dy + th < -pad) return
-    ctx.save()
-    ctx.imageSmoothingEnabled = smoothing
-    ctx.globalAlpha = 1
-    ctx.drawImage(img, 0, 0, iw, ih, Math.round(dx), Math.round(dy), Math.round(targetW), Math.round(th))
-    ctx.restore()
+    depth = Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
+
+    const node = this.add.circle(x, y, 8, 0xcaa33a, 1).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
+    const ring = this.add.circle(x, y, 14).setStrokeStyle(2, 0xffe08a, 0.85).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
+    return {
+      type: 'gold',
+      x,
+      y,
+      weightGrams,
+      rarity,
+      value,
+      depth,
+      revealed: false,
+      node,
+      ring
+    }
   }
 
-  drawPropsOnTile(ctx, props, x0, y0, w, h) {
-    ctx.save()
-    for (const b of props.bushes || []) {
-      this.drawBakedPropImage(ctx, 'bush_001', b.x, b.y, x0, y0, w, h, b.w, 0.9, true)
+  createBuriedJunkPiece(rng, x, y) {
+    const junk = this.rollJunk(rng)
+    const weightGrams = this.rollJunkWeightGrams(rng, junk)
+    const rarity = this.junkRarity(junk)
+    const value = this.junkValue(weightGrams, rarity)
+    const depth = this.rollJunkDepthLayers(rng)
+    const node = this.add.circle(x, y, 7, 0x8a8476, 1).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
+    const ring = this.add.circle(x, y, 13).setStrokeStyle(2, 0x9b947f, 0.75).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
+    return {
+      type: 'junk',
+      x,
+      y,
+      weightGrams,
+      rarity,
+      value,
+      depth,
+      junk,
+      revealed: false,
+      node,
+      ring
     }
-    if (this.textures.exists(TREE_SPRITE_KEY)) {
-      for (const t of props.trees || []) {
-        if (!t || typeof t.x !== 'number' || typeof t.y !== 'number' || typeof t.w !== 'number') continue
-        this.drawBakedPropImage(ctx, TREE_SPRITE_KEY, t.x, t.y, x0, y0, w, h, t.w, 1, true)
+  }
+
+  /**
+   * After procedural fill, ensure every map has one buried item per gold tier + junk.
+   * Adds only missing kinds (does not replace random spawns). Uses free tiles when possible.
+   */
+  ensureGuaranteedBuriedTargets(targets, rng, margin, worldWidth, worldHeight, spawnUniform) {
+    const tileKey = (px, py) => {
+      const t = this.getTileAt(px, py)
+      return `${t.tx},${t.ty}`
+    }
+    const used = new Set()
+    for (const t of targets) {
+      used.add(tileKey(t.x, t.y))
+    }
+
+    const pickPoint = () => {
+      for (let i = 0; i < 120; i++) {
+        const p = spawnUniform()
+        const k = tileKey(p.x, p.y)
+        if (!used.has(k)) {
+          used.add(k)
+          return p
+        }
+      }
+      const p = spawnUniform()
+      used.add(tileKey(p.x, p.y))
+      return p
+    }
+
+    const countGoldRarity = (name) =>
+      targets.reduce(
+        (n, t) => n + (t.type === 'gold' && !t.revealed && (t.rarity?.name || 'Common') === name ? 1 : 0),
+        0
+      )
+    const countJunk = () => targets.reduce((n, t) => n + (t.type === 'junk' && !t.revealed ? 1 : 0), 0)
+
+    const weightForTier = (tier) => {
+      const r = new Phaser.Math.RandomDataGenerator(['prospector-guarantee', this.worldSeed, tier])
+      if (tier === 'Common') return r.realInRange(0.38, 1.1)
+      if (tier === 'Uncommon') return r.realInRange(1.28, 3.88)
+      if (tier === 'Rare') return r.realInRange(4.25, 8.85)
+      if (tier === 'Epic') return r.realInRange(10.6, 26)
+      return r.realInRange(31, 52)
+    }
+
+    const tiers = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary']
+    for (const tier of tiers) {
+      let need = 1 - countGoldRarity(tier)
+      while (need-- > 0) {
+        const p = pickPoint()
+        targets.push(this.createBuriedGoldPiece(rng, p.x, p.y, 'standard', weightForTier(tier)))
       }
     }
-    ctx.restore()
+
+    let jNeed = 1 - countJunk()
+    while (jNeed-- > 0) {
+      const p = pickPoint()
+      targets.push(this.createBuriedJunkPiece(rng, p.x, p.y))
+    }
   }
 
   rollShallowClusterGrams(rng) {
     // Tiny paydirt: keeps shallow patches from reading like “jackpot fields”.
     const u = rng.frac() * 0.998
     const g = -Math.log(1 - u) * 0.4
-    return Phaser.Math.Clamp(g * rng.realInRange(0.82, 1.12), 0.06, 3.8)
+    return Phaser.Math.Clamp(g * rng.realInRange(0.82, 1.12), 0.06, 7.5)
   }
 
   spawnHiddenTargets(worldWidth, worldHeight, counts) {
@@ -1257,53 +1591,11 @@ class MainScene extends Phaser.Scene {
     const addGold = (x, y, clusterMode) => {
       const weightGrams =
         clusterMode === 'shallow' ? this.rollShallowClusterGrams(rng) : this.rollNuggetWeightGrams(rng)
-      const rarity = this.rarityFromWeight(weightGrams)
-      const value = this.valueFromWeight(weightGrams, rarity)
-      let depth = this.rollGoldDepthLayers(rng, weightGrams, rarity)
-      if (clusterMode === 'shallow' && rng.frac() < 0.74) {
-        depth = Math.min(depth, rng.integerInRange(2, 5))
-      } else if (clusterMode === 'deep' && rng.frac() < 0.65) {
-        depth = Math.max(depth, rng.integerInRange(5, 9))
-      }
-      depth = Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
-
-      const node = this.add.circle(x, y, 8, 0xcaa33a, 1).setVisible(false)
-      const ring = this.add.circle(x, y, 14).setStrokeStyle(2, 0xffe08a, 0.85).setVisible(false)
-      targets.push({
-        type: 'gold',
-        x,
-        y,
-        weightGrams,
-        rarity,
-        value,
-        depth,
-        revealed: false,
-        node,
-        ring
-      })
+      targets.push(this.createBuriedGoldPiece(rng, x, y, clusterMode, weightGrams))
     }
 
     const addJunk = (x, y) => {
-      const junk = this.rollJunk(rng)
-      const weightGrams = this.rollJunkWeightGrams(rng, junk)
-      const rarity = this.junkRarity(junk)
-      const value = this.junkValue(weightGrams, rarity)
-      const depth = this.rollJunkDepthLayers(rng)
-      const node = this.add.circle(x, y, 7, 0x8a8476, 1).setVisible(false)
-      const ring = this.add.circle(x, y, 13).setStrokeStyle(2, 0x9b947f, 0.75).setVisible(false)
-      targets.push({
-        type: 'junk',
-        x,
-        y,
-        weightGrams,
-        rarity,
-        value,
-        depth,
-        junk,
-        revealed: false,
-        node,
-        ring
-      })
+      targets.push(this.createBuriedJunkPiece(rng, x, y))
     }
 
     let goldLeft = counts.gold
@@ -1369,73 +1661,69 @@ class MainScene extends Phaser.Scene {
       junkLeft--
     }
 
+    this.ensureGuaranteedBuriedTargets(targets, rng, margin, worldWidth, worldHeight, spawnUniform)
+
     return targets
   }
 
-  pickWeightedDepth(rng, weights) {
-    const max = Math.min(weights.length, this.dig.maxDepth)
-    let sum = 0
-    for (let i = 0; i < max; i++) sum += weights[i]
-    let r = rng.realInRange(0, sum)
-    for (let i = 0; i < max; i++) {
-      r -= weights[i]
-      if (r <= 0) return i + 1
-    }
-    return max
-  }
-
+  /**
+   * Gold burial depth 1..maxDepth: most finds 3–6 taps; layer 1 uncommon; >10 rare; >25 very rare; ~50 extreme.
+   * Heavier nuggets skew deeper on average, with occasional shallow outliers.
+   */
   rollGoldDepthLayers(rng, weightGrams, rarity) {
-    // Depth 1 is intentionally rare for gold; most finds need several digs.
-    // Common has a wide depth spread; bigger/rarer tiers skew deeper; legendary often bottoms-out.
-    const name = rarity.name
+    const maxD = this.dig.maxDepth
+    const name = rarity?.name || 'Common'
 
-    // weights[index] = weight for depth (index + 1), length = maxDepth (10)
-    let weights
-    if (name === 'Legendary') {
-      weights = [1, 1, 2, 3, 5, 9, 14, 20, 26, 34]
-    } else if (name === 'Epic') {
-      weights = [1, 2, 5, 10, 15, 17, 16, 14, 13, 11]
-    } else if (name === 'Rare') {
-      weights = [2, 6, 11, 15, 17, 16, 14, 13, 5, 3]
-    } else if (name === 'Uncommon') {
-      weights = [3, 11, 14, 15, 14, 13, 12, 11, 5, 2]
-    } else {
-      // Common — wide range; layer 1 still uncommon (~few %)
-      weights = [4, 14, 16, 15, 14, 12, 11, 10, 3, 1]
-    }
-
-    // Heavier nuggets within the same rarity pull slightly deeper (ties weight toward tail)
-    const deepBias = Phaser.Math.Clamp((weightGrams - 0.3) / 40, 0, 1)
-    if (deepBias > 0.25 && name !== 'Legendary') {
-      const extra = Math.round(deepBias * 3)
-      for (let i = 0; i < weights.length; i++) {
-        weights[i] *= 1 + (i / (weights.length - 1)) * extra * 0.35
+    let d
+    const u = rng.frac()
+    if (u < 0.61) {
+      const v = rng.frac()
+      if (v < 0.04) d = 1
+      else if (v < 0.11) d = 2
+      else {
+        d = rng.integerInRange(3, 6)
+        if (rng.frac() < 0.22) d += rng.integerInRange(-1, 1)
       }
+    } else if (u < 0.89) {
+      d = rng.integerInRange(7, 12)
+    } else if (u < 0.966) {
+      d = rng.integerInRange(13, 20)
+    } else if (u < 0.992) {
+      d = rng.integerInRange(21, 30)
+    } else if (u < 0.9974) {
+      d = rng.integerInRange(31, 42)
+    } else {
+      d = rng.integerInRange(43, maxD)
     }
 
-    let depth = this.pickWeightedDepth(rng, weights)
+    if (name === 'Legendary' && rng.frac() < 0.36) d += rng.integerInRange(2, 10)
+    else if (name === 'Epic' && rng.frac() < 0.27) d += rng.integerInRange(1, 7)
+    else if (name === 'Rare' && rng.frac() < 0.2) d += rng.integerInRange(0, 5)
+    else if (name === 'Uncommon' && rng.frac() < 0.14) d += rng.integerInRange(0, 3)
+    else if (name === 'Common' && rng.frac() < 0.08) d += rng.integerInRange(0, 2)
 
-    // Small jitter keeps pacing unpredictable without flattening rarity curves
-    if (rng.frac() < 0.28) {
-      depth += rng.integerInRange(-1, 1)
-    }
+    const massT = Phaser.Math.Clamp(Math.log1p(weightGrams) / Math.log1p(220), 0, 1)
+    if (rng.frac() < 0.46 * massT) d += rng.integerInRange(1, 5)
+    if (rng.frac() < 0.056) d -= rng.integerInRange(1, 4)
 
-    return Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
+    d = Phaser.Math.Clamp(d, 1, maxD)
+    if (rng.frac() < 0.21) d += rng.integerInRange(-1, 1)
+    return Phaser.Math.Clamp(d, 1, maxD)
   }
 
+  /** Junk can land anywhere 1..maxDepth; mixes shallow ambiguity with rare deep decoys. */
   rollJunkDepthLayers(rng) {
-    // Any depth; mix uniform draws so junk signals stay ambiguous
-    let d = rng.integerInRange(1, this.dig.maxDepth)
-    if (rng.frac() < 0.26) {
-      d = rng.integerInRange(1, this.dig.maxDepth)
-    }
-    if (rng.frac() < 0.12) {
-      d = rng.integerInRange(1, Math.min(4, this.dig.maxDepth))
-    }
-    if (rng.frac() < 0.12) {
-      d = rng.integerInRange(Math.max(1, this.dig.maxDepth - 3), this.dig.maxDepth)
-    }
-    return Phaser.Math.Clamp(d, 1, this.dig.maxDepth)
+    const maxD = this.dig.maxDepth
+    const u = rng.frac()
+    let d
+    if (u < 0.32) d = rng.integerInRange(1, maxD)
+    else if (u < 0.7) d = rng.integerInRange(2, 14)
+    else if (u < 0.86) d = rng.integerInRange(6, 26)
+    else if (u < 0.95) d = rng.integerInRange(12, maxD)
+    else d = rng.integerInRange(24, maxD)
+    if (rng.frac() < 0.2) d = rng.integerInRange(1, maxD)
+    if (rng.frac() < 0.08) d = rng.integerInRange(Math.max(1, maxD - 8), maxD)
+    return Phaser.Math.Clamp(d, 1, maxD)
   }
 
   rollJunk(rng) {
@@ -1488,18 +1776,32 @@ class MainScene extends Phaser.Scene {
   }
 
   rollNuggetWeightGrams(rng) {
-    // Heavily skewed towards tiny nuggets, with rare heavy outliers.
-    // Most results land under ~1g, sometimes 1-5g, rarely 10g+.
-    const u = rng.frac()
-    const base = -Math.log(1 - u) // exponential(1)
-    const grams = base * 0.55
+    const ep = this.worldGen?.epicChanceMul ?? 1
+    const lg = this.worldGen?.legendaryChanceMul ?? 1
 
-    // Ultra-rare bonus "lumps"
-    if (rng.frac() < 0.06) return grams + rng.realInRange(1.5, 6) // rare bump
-    if (rng.frac() < 0.015) return grams + rng.realInRange(8, 25) // very rare
-    if (rng.frac() < 0.0008) return grams + rng.realInRange(30, 90) // legendary (extremely uncommon)
+    const u0 = Phaser.Math.Clamp(rng.frac(), 1e-12, 1 - 1e-12)
+    let grams = -Math.log(1 - u0) * 0.52
 
-    return grams
+    if (rng.frac() < 0.064) grams += rng.realInRange(0.35, 6.5)
+
+    // Log-uniform heavy veins: medium masses uncommon, huge masses exponentially rare (no hard cap).
+    const pMed = Math.min(0.016 * ep, 0.2)
+    if (rng.frac() < pMed) {
+      grams += Math.exp(rng.realInRange(Math.log(3.2), Math.log(240)))
+    }
+
+    // Colossal / mythic tail — intentionally rarer than legacy lump odds so random legendaries stay scarce
+    // beyond the single guaranteed legendary nugget per map.
+    const pLeg = Math.min(0.00038 * lg, 0.042)
+    if (rng.frac() < pLeg) {
+      grams += Math.exp(rng.realInRange(Math.log(14), Math.log(16000)))
+    }
+
+    if (grams < 900 && rng.frac() < 0.0034 * Math.min(1.12, ep)) {
+      grams += Math.exp(rng.realInRange(Math.log(1.6), Math.log(520)))
+    }
+
+    return Math.max(0.02, grams)
   }
 
   rarityFromWeight(weightGrams) {
@@ -1551,6 +1853,8 @@ class MainScene extends Phaser.Scene {
   }
 
   formatGrams(g) {
+    if (!Number.isFinite(g) || g < 0) return '0g'
+    if (g >= 100) return `${g.toFixed(0)}g`
     if (g >= 10) return `${g.toFixed(1)}g`
     if (g >= 1) return `${g.toFixed(2)}g`
     return `${g.toFixed(3)}g`
@@ -1697,6 +2001,8 @@ class MainScene extends Phaser.Scene {
 
     if (!found) return
 
+    this.suppressDetectorBeeps()
+
     found.revealed = true
     found.node.setVisible(true)
     found.ring.setVisible(true)
@@ -1708,27 +2014,14 @@ class MainScene extends Phaser.Scene {
       this.foundGold.push(found)
       this.updateLeaderboardUI()
 
-      // If this is a legendary nugget, record it in the local museum board.
-      const record = this.maybeRecordLegendary(found)
-      if (record.isRecord) {
-        // Make the moment feel historic
-        if (this.encounter?.root) this.encounter.root.classList.add('historic')
-        this.recordSound()
-        if (this.recordFlash) {
-          this.recordFlash.setAlpha(0)
-          this.tweens.add({
-            targets: this.recordFlash,
-            alpha: { from: 0, to: 0.55 },
-            duration: 120,
-            yoyo: true,
-            ease: 'Sine.easeOut'
-          })
-        }
-      }
-
       const rareShake =
         found.rarity.name === 'Rare' || found.rarity.name === 'Epic' || found.rarity.name === 'Legendary'
-      if (rareShake) {
+      const w = found.weightGrams || 0
+      if (w >= 155) {
+        this.cameras.main.shake(220, 0.012)
+      } else if (w >= 78) {
+        this.cameras.main.shake(175, 0.0085)
+      } else if (rareShake) {
         const intensity =
           found.rarity.name === 'Legendary' ? 0.010 : found.rarity.name === 'Epic' ? 0.007 : 0.005
         this.cameras.main.shake(140, intensity)
@@ -1744,11 +2037,13 @@ class MainScene extends Phaser.Scene {
 
     if (this.bagOpen) this.renderBag()
     this.refreshGoldLeftHud()
+    if (!this.encounterOpen) this.releaseDetectorBeeps()
   }
 
   update() {
     if (!this.player?.body) return
 
+    try {
     // Enable the Continue button once the linger delay passes
     if (this.encounterOpen && this.encounter?.close) {
       if (this.canDismissEncounter()) this.encounter.close.disabled = false
@@ -1773,7 +2068,7 @@ class MainScene extends Phaser.Scene {
     }
 
     // Freeze everything while any overlay is open
-    if (this.encounterOpen || this.bagOpen || this.legendaryOpen) {
+    if (this.encounterOpen || this.bagOpen) {
       body.setVelocity(0, 0)
     } else if (this.time.now < this.movementPausedUntilMs) {
       body.setVelocity(0, 0)
@@ -1782,7 +2077,7 @@ class MainScene extends Phaser.Scene {
     }
 
     // Buried-target detector (gold + junk); refresh faster when the return is hot.
-    if (!this.encounterOpen && !this.bagOpen && !this.legendaryOpen && this.time.now >= this.nextDetectorUpdateAtMs) {
+    if (!this.encounterOpen && !this.bagOpen && this.time.now >= this.nextDetectorUpdateAtMs) {
       const buried = this.nearestBuriedTargetInfo(this.player.x, this.player.y)
       const eff = this.effectiveBuriedDistance(buried)
       const detector = this.detectorValueFromEffectiveDistance(eff)
@@ -1825,8 +2120,13 @@ class MainScene extends Phaser.Scene {
       }
     }
 
+    // Dig before detector beeps so a successful find suppresses beeps in the same frame.
+    if (!this.encounterOpen && !this.bagOpen && this.digKey && Phaser.Input.Keyboard.JustDown(this.digKey)) {
+      this.tryDig()
+    }
+
     // Beep rate + pitch from effective distance, depth progress, and buried “mass” (gold or junk — stays ambiguous).
-    if (Number.isFinite(this.cachedEffectiveDist)) {
+    if (!this.encounterOpen && !this.bagOpen && Number.isFinite(this.cachedEffectiveDist)) {
       const closeness = this.cachedCloseness
       const locked = this.cachedDetectorLocked
       const mass = this.cachedBuriedMass || 0
@@ -1883,25 +2183,18 @@ class MainScene extends Phaser.Scene {
       return
     }
 
-    // Dig action
-    if (!this.encounterOpen && !this.bagOpen && this.digKey && Phaser.Input.Keyboard.JustDown(this.digKey)) {
-      this.tryDig()
-    }
-
-    // Bag / Legendary panel hotkeys
+    // Bag hotkey
     if (this.keyB && Phaser.Input.Keyboard.JustDown(this.keyB)) {
       this.toggleBag()
-      return
-    }
-    if (this.keyL && Phaser.Input.Keyboard.JustDown(this.keyL)) {
-      this.toggleLegendaryPanel()
       return
     }
     if (this.keyEsc && Phaser.Input.Keyboard.JustDown(this.keyEsc)) {
       if (this.encounterOpen) this.closeEncounter()
       else if (this.bagOpen) this.closeBag()
-      else if (this.legendaryOpen) this.closeLegendaryPanel()
       return
+    }
+    } finally {
+      this.syncDepthObjects()
     }
   }
 }
