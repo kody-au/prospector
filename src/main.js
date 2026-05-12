@@ -2,12 +2,30 @@ import Phaser from 'phaser'
 import characterFrontUrl from './assets/character-front.png?url'
 import bush001Url from './assets/bush-001.png?url'
 import tree001Url from './assets/tree-001.png?url'
+import uteUrl from './assets/ute.png?url'
+import emuUrl from './assets/emu.png?url'
+import kangarooUrl from './assets/kangaroo.png?url'
+import groundGrass001Url from './assets/ground-grass-001.svg?url'
 
 // Bush PNG may ship with a flat sand square — key these RGBs to transparent.
 // Tall trees use TREE_SPRITE_KEY only — never add it to BUSH_TEXTURE_KEYS (foliage/bark can chroma away).
 const BUSH_TEXTURE_KEYS = ['bush_001']
 /** World tree sprite (`tree-001.png`). Bushes use `bush_001` only — different asset and code paths. */
 const TREE_SPRITE_KEY = 'tree_001'
+/** Player’s ute (`ute.png`) — one static prop near spawn. */
+const UTE_SPRITE_KEY = 'ute'
+
+/** Ambient wildlife sprites */
+const WILDLIFE_EMU_KEY = 'emu'
+const WILDLIFE_KANGAROO_KEY = 'kangaroo'
+
+/** Baked grass overlay on 50px world tiles (`ground-grass-001.svg`). */
+const GROUND_GRASS_KEY = 'ground_grass_001'
+/** Opaque sand+grass stamp for terrain bake (avoids WebGL/canvas transparency upload issues). */
+const GROUND_GRASS_OPAQUE_KEY = 'ground_grass_opaque'
+
+/** Excavation grid and baked grass overlay — same size everywhere. */
+const DIG_WORLD_TILE = 50
 
 /** World-space layers: keep below any Y-sorted actor (Math.floor(y) can reach ~8k). */
 const DEPTH_TERRAIN = -20000
@@ -15,6 +33,10 @@ const DEPTH_HOLES = -19000
 const DEPTH_DIG_PARTICLES = -18900
 /** Above all world Y depths; revealed markers stay on top of actors. */
 const DEPTH_REVEALED_FIND = 50000
+/** Dev overlay: hidden-gold markers (below revealed find art). */
+const DEPTH_DEBUG_HIDDEN_GOLD = 45000
+/** Testing: +10,000% = 101× odds for heavy-vein rolls in rollNuggetWeightGrams when Gold rush is on (no pMed/pLeg/bonus caps). */
+const GOLD_RUSH_WEIGHT_CHANCE_MUL = 101
 
 const BUSH_ANCHOR_Y = 0.9
 
@@ -30,6 +52,10 @@ const BUSH_CHROMA_RGB = [
 document.body.style.margin = '0'
 document.body.style.background = '#FFDE91' // ground (matches baked sand)
 
+/** localStorage keys — world gen sliders + debug/testing toggles (extend debug JSON for new flags). */
+const LS_WORLDGEN = 'prospector.worldGen.v1'
+const LS_DEBUG = 'prospector.debug.v1'
+
 class MainScene extends Phaser.Scene {
   init(data) {
     if (data && typeof data.worldSeed === 'string' && data.worldSeed.length > 0) {
@@ -39,13 +65,103 @@ class MainScene extends Phaser.Scene {
     }
 
     const wg = data?.worldGen
-    const gGold = Math.round(Number(wg?.goldAmount))
-    const gEpic = Number(wg?.epicChanceMul)
-    const gLeg = Number(wg?.legendaryChanceMul)
-    this.worldGen = {
-      goldAmount: Number.isFinite(gGold) ? Phaser.Math.Clamp(gGold, 8, 50) : 27,
-      epicChanceMul: Number.isFinite(gEpic) ? Phaser.Math.Clamp(gEpic, 0, 2) : 1,
-      legendaryChanceMul: Number.isFinite(gLeg) ? Phaser.Math.Clamp(gLeg, 0, 2) : 1
+    const fromRestart =
+      wg &&
+      typeof wg === 'object' &&
+      Number.isFinite(Number(wg.goldAmount)) &&
+      Number.isFinite(Number(wg.epicChanceMul)) &&
+      Number.isFinite(Number(wg.legendaryChanceMul))
+
+    if (fromRestart) {
+      this.worldGen = {
+        goldAmount: Phaser.Math.Clamp(Math.round(Number(wg.goldAmount)), 8, 50),
+        epicChanceMul: Phaser.Math.Clamp(Number(wg.epicChanceMul), 0, 2),
+        legendaryChanceMul: Phaser.Math.Clamp(Number(wg.legendaryChanceMul), 0, 2)
+      }
+    } else {
+      const base = { goldAmount: 27, epicChanceMul: 1, legendaryChanceMul: 1 }
+      const stored = this.readWorldGenFromStorage()
+      this.worldGen = {
+        goldAmount: stored?.goldAmount ?? base.goldAmount,
+        epicChanceMul: stored?.epicChanceMul ?? base.epicChanceMul,
+        legendaryChanceMul: stored?.legendaryChanceMul ?? base.legendaryChanceMul
+      }
+    }
+  }
+
+  readWorldGenFromStorage() {
+    try {
+      const raw = localStorage.getItem(LS_WORLDGEN)
+      if (!raw) return null
+      const o = JSON.parse(raw)
+      if (!o || typeof o !== 'object') return null
+      const out = {}
+      if (Number.isFinite(Number(o.goldAmount))) {
+        out.goldAmount = Phaser.Math.Clamp(Math.round(Number(o.goldAmount)), 8, 50)
+      }
+      if (Number.isFinite(Number(o.epicChanceMul))) {
+        out.epicChanceMul = Phaser.Math.Clamp(Number(o.epicChanceMul), 0, 2)
+      }
+      if (Number.isFinite(Number(o.legendaryChanceMul))) {
+        out.legendaryChanceMul = Phaser.Math.Clamp(Number(o.legendaryChanceMul), 0, 2)
+      }
+      return Object.keys(out).length ? out : null
+    } catch {
+      return null
+    }
+  }
+
+  persistWorldGenFromDom() {
+    try {
+      const gg = document.getElementById('gen-gold')
+      const ge = document.getElementById('gen-epic')
+      const gl = document.getElementById('gen-legendary')
+      if (!gg || !ge || !gl) return
+      const payload = {
+        goldAmount: Phaser.Math.Clamp(Math.round(Number(gg.value)), 8, 50),
+        epicChanceMul: Phaser.Math.Clamp(Number(ge.value) / 100, 0, 2),
+        legendaryChanceMul: Phaser.Math.Clamp(Number(gl.value) / 100, 0, 2)
+      }
+      localStorage.setItem(LS_WORLDGEN, JSON.stringify(payload))
+    } catch {
+      /* ignore quota / private mode */
+    }
+  }
+
+  applyDebugFromStorage() {
+    let o = {}
+    try {
+      const raw = localStorage.getItem(LS_DEBUG)
+      if (raw) o = JSON.parse(raw) || {}
+    } catch {
+      o = {}
+    }
+    const sg = document.getElementById('hud-debug-show-gold')
+    const gr = document.getElementById('hud-gold-rush')
+    if (sg && typeof o.showGold === 'boolean') sg.checked = o.showGold
+    if (gr && typeof o.goldRush === 'boolean') gr.checked = o.goldRush
+  }
+
+  persistDebugFromStorage() {
+    try {
+      let base = {}
+      try {
+        const raw = localStorage.getItem(LS_DEBUG)
+        if (raw) base = JSON.parse(raw) || {}
+      } catch {
+        base = {}
+      }
+      if (!base || typeof base !== 'object') base = {}
+      const sg = document.getElementById('hud-debug-show-gold')
+      const gr = document.getElementById('hud-gold-rush')
+      const o = {
+        ...base,
+        showGold: !!(sg && sg.checked),
+        goldRush: !!(gr && gr.checked)
+      }
+      localStorage.setItem(LS_DEBUG, JSON.stringify(o))
+    } catch {
+      /* ignore */
     }
   }
 
@@ -53,6 +169,10 @@ class MainScene extends Phaser.Scene {
     this.load.image('player_front', characterFrontUrl)
     this.load.image('bush_001', bush001Url)
     this.load.image(TREE_SPRITE_KEY, tree001Url)
+    this.load.image(UTE_SPRITE_KEY, uteUrl)
+    this.load.image(WILDLIFE_EMU_KEY, emuUrl)
+    this.load.image(WILDLIFE_KANGAROO_KEY, kangarooUrl)
+    this.load.image(GROUND_GRASS_KEY, groundGrass001Url)
   }
 
   stripFlatBackgroundFromPropTextures(keys, rgbKeys, rgbDistanceThreshold) {
@@ -111,20 +231,46 @@ class MainScene extends Phaser.Scene {
     const spawnCx = worldWidth * 0.5
     const spawnCy = worldHeight * 0.5
     this.ensureNearPlayerTree(props, spawnCx, spawnCy, worldWidth, worldHeight)
-    this.buildBakedBackground(worldWidth, worldHeight)
+    const grassKeys = props.grassTileKeys || new Set()
+    const treesList = props.trees
+    if (treesList?.length) {
+      const t = treesList[treesList.length - 1]
+      const ts = DIG_WORLD_TILE
+      const nCellX = Math.floor(worldWidth / ts)
+      const nCellY = Math.floor(worldHeight / ts)
+      const nr = new Phaser.Math.RandomDataGenerator(['prospector-grass-near-start-tree', this.worldSeed])
+      for (let j = 0; j < 22; j++) {
+        if (nr.frac() > 0.65) continue
+        const ox = nr.realInRange(-88, 88)
+        const oy = nr.realInRange(-72, 72)
+        const mtx = Math.floor((t.x + ox) / ts)
+        const mty = Math.floor((t.y + oy) / ts)
+        if (mtx >= 1 && mty >= 1 && mtx < nCellX - 1 && mty < nCellY - 1) grassKeys.add(`${mtx},${mty}`)
+      }
+    }
+    this.buildBakedBackground(worldWidth, worldHeight, grassKeys)
 
     // Excavation (tile-based digging) — must exist before spawning targets (depth rolls use maxDepth).
-    // Each Space press deepens the current tile by 1 layer.
+    // Hold Space to deepen the current tile at holdDigIntervalMs (first tick on press is immediate).
+    // Soil ends at maxDepth (100). Stratum hardClayDepth (101) is hard clay / bedrock: further digs do not deepen.
     this.dig = {
-      tileSize: 50,
-      maxDepth: 50,
-      // ~same max vertical signal as old 10×70 when depths go to 50
+      tileSize: DIG_WORLD_TILE,
+      maxDepth: 100,
+      hardClayDepth: 101,
+      holdDigIntervalMs: 232,
+      // ~same max vertical signal as old 10×70 when maxDepth was 50
       depthScalePx: 14,
       depthByTile: new Map(), // key "tx,ty" -> depth int
       holes: new Map() // key "tx,ty" -> Image
     }
     this.createHoleTextures()
     this.createDigParticles()
+
+    this.applyDebugFromStorage()
+    const goldRushEl = document.getElementById('hud-gold-rush')
+    this._goldRush = !!(goldRushEl && goldRushEl.checked)
+    this._onGoldRushChange = () => this.persistDebugFromStorage()
+    if (goldRushEl) goldRushEl.addEventListener('change', this._onGoldRushChange)
 
     // Hidden targets (gold + junk). Detector will lead to either.
     this.targets = this.spawnHiddenTargets(worldWidth, worldHeight, {
@@ -133,6 +279,7 @@ class MainScene extends Phaser.Scene {
     })
     this.foundGold = []
     this.foundJunk = []
+    this.sessionFindsLog = []
 
     // Player sprite (compact hitbox under feet; movement unchanged)
     const dispW = 36
@@ -147,8 +294,39 @@ class MainScene extends Phaser.Scene {
     this.player.body.setOffset((dispW - 18) / 2, dispH - 12 - 3)
     this.player.body.setCollideWorldBounds(true)
 
+    this.playerUte = null
+    if (this.textures.exists(UTE_SPRITE_KEY)) {
+      const tex = this.textures.get(UTE_SPRITE_KEY)
+      const fr = tex.get()
+      const src = tex.getSourceImage()
+      const iw = Math.max(1, src?.naturalWidth || src?.width || fr.width || 1)
+      const uteTargetW = 142
+      const scale = uteTargetW / iw
+      const gap = 22
+      const playerTop = spawnY - dispH * 0.5
+      const uteBottomY = playerTop - gap
+      const ux = spawnX
+      this.playerUte = this.add.image(ux, uteBottomY, UTE_SPRITE_KEY).setOrigin(0.5, 1)
+      this.playerUte.setScale(scale, scale)
+    }
+
+    this.detectorReadout = this.add
+      .text(spawnX + dispW * 0.5 + 2, spawnY - dispH * 0.5 - 2, '0', {
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+        fontSize: '10px',
+        color: '#000000'
+      })
+      .setOrigin(0, 0)
+
     this.spawnFloraSprites(props)
-    this.depthObjects = [this.player, ...this.floraSprites]
+    this.spawnAmbientWildlife(worldWidth, worldHeight)
+    this.depthObjects = [
+      this.player,
+      this.detectorReadout,
+      ...(this.playerUte ? [this.playerUte] : []),
+      ...this.floraSprites,
+      ...(this.wildlife || []).map((w) => w.sprite)
+    ]
 
     // Brief movement lock after successful digs (game feel)
     this.movementPausedUntilMs = 0
@@ -156,6 +334,8 @@ class MainScene extends Phaser.Scene {
     // WASD movement
     this.keys = this.input.keyboard.addKeys('W,A,S,D')
     this.digKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE)
+    this._lastHoldDigAtMs = -Infinity
+    this._digHoldNeedsClear = false
 
     // Smooth camera follow (zoom 1:1 — world pixels match screen pixels)
     this.cameras.main.startFollow(this.player, true, 0.12, 0.12)
@@ -167,10 +347,8 @@ class MainScene extends Phaser.Scene {
     // HTML HUD overlay (above the canvas)
     // We use regular HTML for crisp text and keep Phaser text only for in-world popups.
     this.hud = {
-      detector: document.getElementById('hud-detector'),
       signal: document.getElementById('hud-signal'),
       goldLeft: document.getElementById('hud-gold-left'),
-      help: document.getElementById('hud-help'),
       leaderboard: document.getElementById('hud-leaderboard'),
       fps: document.getElementById('hud-fps'),
       bagBtn: document.getElementById('hud-bag')
@@ -217,11 +395,36 @@ class MainScene extends Phaser.Scene {
       this.bag.close.addEventListener('click', () => this.closeBag())
     }
 
+    // Space on overlays: dismiss gold encounter when Continue is live; otherwise block default button activation.
+    this._swallowSpaceOnOverlays = (e) => {
+      if (e.code !== 'Space' && e.key !== ' ') return
+      const onEncounterRoot = this.encounter?.root && e.currentTarget === this.encounter.root
+      if (onEncounterRoot && this.encounterOpen && this.canDismissEncounter()) {
+        e.preventDefault()
+        e.stopPropagation()
+        this.closeEncounter()
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+    }
+    if (this.encounter?.root) {
+      this.encounter.root.addEventListener('keydown', this._swallowSpaceOnOverlays, true)
+    }
+    if (this.bag?.root) {
+      this.bag.root.addEventListener('keydown', this._swallowSpaceOnOverlays, true)
+    }
+    this.events.once('shutdown', () => {
+      if (this.encounter?.root) this.encounter.root.removeEventListener('keydown', this._swallowSpaceOnOverlays, true)
+      if (this.bag?.root) this.bag.root.removeEventListener('keydown', this._swallowSpaceOnOverlays, true)
+    })
+
     const seedBtn = document.getElementById('hud-seed')
     if (seedBtn) {
       this._onSeedClick = () => {
         if (this.encounterOpen) this.closeEncounter()
         if (this.bagOpen) this.closeBag()
+        this.persistWorldGenFromDom()
         const elGold = document.getElementById('gen-gold')
         const elEpic = document.getElementById('gen-epic')
         const elLeg = document.getElementById('gen-legendary')
@@ -250,6 +453,7 @@ class MainScene extends Phaser.Scene {
       if (!rangeEl || !valEl) return
       const onInput = () => {
         valEl.textContent = format(rangeEl)
+        this.persistWorldGenFromDom()
       }
       onInput()
       rangeEl.addEventListener('input', onInput)
@@ -270,9 +474,25 @@ class MainScene extends Phaser.Scene {
       ;[gg, ge, gl].forEach((el) => el?.dispatchEvent(new Event('input', { bubbles: true })))
     }
     syncSlidersFromWorldGen()
+    const debugGoldCb = document.getElementById('hud-debug-show-gold')
+    if (debugGoldCb) {
+      this._onDebugGoldToggle = () => {
+        this._showDebugGold = !!debugGoldCb.checked
+        this.syncDebugGoldOverlay()
+        this.persistDebugFromStorage()
+      }
+      debugGoldCb.addEventListener('change', this._onDebugGoldToggle)
+      this._showDebugGold = !!debugGoldCb.checked
+      if (this._showDebugGold) this.syncDebugGoldOverlay()
+    }
     this.events.once('shutdown', () => {
       for (const fn of this._worldGenInputCleanups) fn()
       this._worldGenInputCleanups = []
+      this.clearDebugGoldOverlay()
+      const cb = document.getElementById('hud-debug-show-gold')
+      if (cb && this._onDebugGoldToggle) cb.removeEventListener('change', this._onDebugGoldToggle)
+      const grEl = document.getElementById('hud-gold-rush')
+      if (grEl && this._onGoldRushChange) grEl.removeEventListener('change', this._onGoldRushChange)
     })
 
     // Simple procedural beep (no external audio files)
@@ -300,12 +520,11 @@ class MainScene extends Phaser.Scene {
     this.nextFpsUpdateAtMs = 0
 
     // Initialize HUD once
-    this.hudSet('detector', '0')
     this.hudSet('signal', 'Signal weak')
-    this.hudSet('help', 'WASD move • Space dig')
     this.hudSet('leaderboard', 'Top Nuggets\n—')
     this.hudSet('fps', 'FPS: --')
     this.refreshGoldLeftHud()
+    this.refreshFindsHud()
 
     // Cache keys (avoid creating them in update)
     this.keyB = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.B)
@@ -413,30 +632,133 @@ class MainScene extends Phaser.Scene {
     }
   }
 
-  createDigParticles() {
-    // Tiny one-shot dirt particles, only on dig (not continuous).
-    if (!this.textures.exists('dirt')) {
-      const g = this.add.graphics()
-      g.fillStyle(0x6b6046, 1)
-      g.fillCircle(2, 2, 1.7)
-      g.generateTexture('dirt', 4, 4)
-      g.destroy()
-    }
+  /** RGB tint for dig debris: light sand at shallow depth → dark earth at max depth. */
+  digParticleTintForDepth(depthLayers) {
+    const max = Math.max(1, this.dig.maxDepth)
+    const u = Phaser.Math.Clamp(depthLayers / max, 0, 1)
+    const r1 = 0xe9
+    const g1 = 0xca
+    const b1 = 0x80
+    const r2 = 0x42
+    const g2 = 0x36
+    const b2 = 0x22
+    const r = Math.round(r1 + (r2 - r1) * u)
+    const g = Math.round(g1 + (g2 - g1) * u)
+    const b = Math.round(b1 + (b2 - b1) * u)
+    return (r << 16) | (g << 8) | b
+  }
 
+  createDigParticles() {
+    // One-shot dig chips: 10×10 warm squares, slow fade (texture rebuilt each scene).
+    if (this.textures.exists('dirt')) this.textures.remove('dirt')
+    const g = this.add.graphics()
+    g.fillStyle(0xe9ca80, 1)
+    g.fillRect(0, 0, 10, 10)
+    g.generateTexture('dirt', 10, 10)
+    g.destroy()
+
+    this._digParticleTint = 0xffffff
     this.dirtParticles = this.add.particles(0, 0, 'dirt', {
-      speed: { min: 25, max: 70 },
+      speed: { min: 18, max: 52 },
       angle: { min: 200, max: 340 },
-      lifespan: { min: 220, max: 520 },
+      lifespan: { min: 1400, max: 2600 },
       quantity: 0,
-      scale: { start: 0.9, end: 0.0 },
-      alpha: { start: 0.55, end: 0.0 }
+      scale: { start: 1, end: 0.92 },
+      alpha: { start: 0.92, end: 0 }
     })
+    this.dirtParticles.emitCallbackScope = this
+    this.dirtParticles.emitCallback = function (particle) {
+      particle.tint = this._digParticleTint
+    }
     this.dirtParticles.setDepth(DEPTH_DIG_PARTICLES)
   }
 
   hudSet(key, value) {
     const el = this.hud?.[key]
     if (el) el.textContent = value
+  }
+
+  /** Hard clay / bedrock: dense low thud + short metallic clink (procedural). */
+  hardClayStrikeSound() {
+    if (!this.audioEnabled || !this.audioCtx) return
+    if (this.audioCtx.state === 'suspended') {
+      this.audioCtx.resume().catch(() => {})
+    }
+    if (this.audioCtx.state === 'suspended') return
+
+    const t0 = this.audioCtx.currentTime
+    const tEnd = t0 + 0.11
+
+    // Dense body (two detuned sines = dead “clay” thunk)
+    const body1 = this.audioCtx.createOscillator()
+    body1.type = 'sine'
+    body1.frequency.setValueAtTime(58, t0)
+    body1.frequency.exponentialRampToValueAtTime(38, t0 + 0.072)
+
+    const body2 = this.audioCtx.createOscillator()
+    body2.type = 'triangle'
+    body2.frequency.setValueAtTime(74, t0)
+    body2.frequency.exponentialRampToValueAtTime(44, t0 + 0.055)
+
+    const bodyGain = this.audioCtx.createGain()
+    bodyGain.gain.setValueAtTime(0.0001, t0)
+    bodyGain.gain.exponentialRampToValueAtTime(0.072, t0 + 0.004)
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, tEnd)
+
+    body1.connect(bodyGain)
+    body2.connect(bodyGain)
+    bodyGain.connect(this.audioCtx.destination)
+    body1.start(t0)
+    body1.stop(tEnd)
+    body2.start(t0)
+    body2.stop(tEnd - 0.012)
+
+    // Short “tool ring” — narrow noise burst
+    const nbuf = this.audioCtx.createBuffer(1, Math.floor(this.audioCtx.sampleRate * 0.045), this.audioCtx.sampleRate)
+    const nd = nbuf.getChannelData(0)
+    for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * 0.55
+    const ns = this.audioCtx.createBufferSource()
+    ns.buffer = nbuf
+    const nf = this.audioCtx.createBiquadFilter()
+    nf.type = 'bandpass'
+    nf.frequency.value = 920
+    nf.Q.value = 4.2
+    const ng = this.audioCtx.createGain()
+    ng.gain.setValueAtTime(0.0001, t0)
+    ng.gain.exponentialRampToValueAtTime(0.028, t0 + 0.002)
+    ng.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.038)
+    ns.connect(nf)
+    nf.connect(ng)
+    ng.connect(this.audioCtx.destination)
+    ns.start(t0)
+    ns.stop(t0 + 0.042)
+
+    // Tiny square ping for “iron on stone” edge (lowpassed — short, not piercing)
+    const ping = this.audioCtx.createOscillator()
+    ping.type = 'square'
+    ping.frequency.setValueAtTime(210, t0)
+    const pf = this.audioCtx.createBiquadFilter()
+    pf.type = 'lowpass'
+    pf.frequency.value = 1400
+    pf.Q.value = 0.7
+    const pg = this.audioCtx.createGain()
+    pg.gain.setValueAtTime(0.0001, t0)
+    pg.gain.exponentialRampToValueAtTime(0.01, t0 + 0.001)
+    pg.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.022)
+    ping.connect(pf)
+    pf.connect(pg)
+    pg.connect(this.audioCtx.destination)
+    ping.start(t0)
+    ping.stop(t0 + 0.024)
+  }
+
+  /** At max soil depth: no deeper cut, final feedback only. */
+  handleHardClayStrike() {
+    this.hardClayStrikeSound()
+    this.cameras.main.shake(85, 0.0042)
+    this.movementPausedUntilMs = Math.max(this.movementPausedUntilMs, this.time.now + 100)
+    this.nextDetectorUpdateAtMs = 0
+    this.nextBeepAtMs = Math.max(this.nextBeepAtMs, this.time.now + 380)
   }
 
   refreshGoldLeftHud() {
@@ -449,6 +771,38 @@ class MainScene extends Phaser.Scene {
     const label = sum <= 0 ? '0g' : this.formatGrams(sum)
     this.hudSet('goldLeft', label)
     this.refreshMapContentsSummary()
+  }
+
+  /** Bottom strip: session take + last few finds (DOM only on dig, not per frame). */
+  refreshFindsHud() {
+    const totalEl = document.getElementById('hud-finds-total')
+    const rowEl = document.getElementById('hud-finds-items')
+    if (!totalEl || !rowEl) return
+
+    let total = 0
+    for (const g of this.foundGold || []) total += Number(g.value) || 0
+    for (const j of this.foundJunk || []) total += Number(j.value) || 0
+    totalEl.textContent = this.formatMoneyUsd(total)
+
+    const log = this.sessionFindsLog || []
+    const recent = log.slice(-8)
+    if (!recent.length) {
+      rowEl.innerHTML = '<span class="finds-empty">No finds yet</span>'
+      return
+    }
+
+    const parts = []
+    for (const f of recent) {
+      const src = f.iconDataUrl || ''
+      const grams = this.escapeHtml(this.formatGrams(f.weightGrams || 0))
+      const val = this.escapeHtml(this.formatMoneyUsd(f.value || 0))
+      const title = this.escapeHtml((f.displayName || '').slice(0, 120))
+      const img = src ? `<img alt="" src="${src}">` : '<div class="find-icon-ph" aria-hidden="true"></div>'
+      parts.push(
+        `<div class="find-chip" title="${title}">${img}<div class="find-meta"><span class="find-w">${grams}</span><span class="find-v">${val}</span></div></div>`
+      )
+    }
+    rowEl.innerHTML = parts.join('')
   }
 
   /** Buried targets only (no positions); updates with digs and new seeds. */
@@ -509,6 +863,7 @@ class MainScene extends Phaser.Scene {
     this.bagOpen = false
     this.bag.root.setAttribute('aria-hidden', 'true')
     this.movementPausedUntilMs = this.time.now + 120
+    this._digHoldNeedsClear = !!this.digKey?.isDown
   }
 
   renderBag() {
@@ -519,14 +874,14 @@ class MainScene extends Phaser.Scene {
     const junk = [...this.foundJunk]
 
     const totalGoldValue = gold.reduce((sum, g) => sum + (g.value || 0), 0)
-    if (this.bag.total) this.bag.total.textContent = `$${totalGoldValue}`
+    if (this.bag.total) this.bag.total.textContent = this.formatMoneyUsd(totalGoldValue)
 
     const rowHtml = (item) => {
       const icon = item.iconDataUrl ? `<img src="${item.iconDataUrl}" alt="" />` : ''
       const safeName = this.escapeHtml(item.displayName || item.name || 'Find')
       const safeRarity = this.escapeHtml(item.rarity?.name || 'Common')
       const safeWeight = this.escapeHtml(this.formatGrams(item.weightGrams || 0))
-      const safeValue = this.escapeHtml(`$${item.value || 0}`)
+      const safeValue = this.escapeHtml(this.formatMoneyUsd(item.value || 0))
       return `
         <div class="row">
           <div class="icon">${icon}</div>
@@ -557,6 +912,29 @@ class MainScene extends Phaser.Scene {
       .replaceAll('>', '&gt;')
       .replaceAll('"', '&quot;')
       .replaceAll("'", '&#039;')
+  }
+
+  /**
+   * Dollar display: full amount under 1K; compact K/M with one decimal (floored) from 1K up.
+   * e.g. 1400 → $1.4K, 17511 → $17.5K, 1566444 → $1.5M
+   */
+  formatMoneyUsd(amount) {
+    const n = Math.max(0, Number(amount) || 0)
+    if (n >= 1_000_000_000) {
+      const x = Math.floor((n / 1_000_000_000) * 10) / 10
+      return `$${x.toFixed(1)}B`
+    }
+    if (n >= 1_000_000) {
+      const x = Math.floor((n / 1_000_000) * 10) / 10
+      return `$${x.toFixed(1)}M`
+    }
+    if (n >= 1000) {
+      const x = Math.floor((n / 1000) * 10) / 10
+      return `$${x.toFixed(1)}K`
+    }
+    const rounded = Math.round(n * 100) / 100
+    if (Number.isInteger(rounded)) return `$${rounded}`
+    return `$${rounded.toFixed(2)}`
   }
 
   /** Extra copy + styling for exceptionally heavy gold (rarity labels unchanged). */
@@ -597,22 +975,26 @@ class MainScene extends Phaser.Scene {
     this.movementPausedUntilMs = Number.POSITIVE_INFINITY
     this.playDiscoverySound(found)
 
-    // Delay before the popup can be dismissed (rare/legendary linger longer)
+    // Delay before Continue is enabled: gold always 500ms (junk keeps rarity-based linger).
     const rarity = found.rarity?.name || 'Common'
-    let delayMs =
-      rarity === 'Legendary'
-        ? 1700
-        : rarity === 'Epic'
-          ? 1400
-          : rarity === 'Rare'
-            ? 1200
-            : 800
+    let delayMs
+    if (found.type === 'gold') {
+      delayMs = 500
+    } else {
+      delayMs =
+        rarity === 'Legendary'
+          ? 1700
+          : rarity === 'Epic'
+            ? 1400
+            : rarity === 'Rare'
+              ? 1200
+              : 800
+    }
 
     const root = this.encounter.root
     root.classList.remove('rare', 'legendary', 'historic', 'mass-grand', 'mass-colossal', 'mass-mythic')
 
     const mass = this.goldMassCallout(found)
-    if (mass) delayMs += mass.delay
     this.encounterCanDismissAtMs = this.time.now + delayMs
     if (this.encounter.close) this.encounter.close.disabled = true
 
@@ -620,7 +1002,7 @@ class MainScene extends Phaser.Scene {
     if (this.encounter.name) this.encounter.name.textContent = nuggetName
     if (this.encounter.weight) this.encounter.weight.textContent = this.formatGrams(found.weightGrams)
     if (this.encounter.rarity) this.encounter.rarity.textContent = found.rarity.name
-    if (this.encounter.value) this.encounter.value.textContent = `$${found.value}`
+    if (this.encounter.value) this.encounter.value.textContent = this.formatMoneyUsd(found.value)
 
     const co = this.encounter.callout
     if (co) {
@@ -846,6 +1228,7 @@ class MainScene extends Phaser.Scene {
     }
     this.movementPausedUntilMs = this.time.now + 120
     this.releaseDetectorBeeps()
+    this._digHoldNeedsClear = !!this.digKey?.isDown
   }
 
   renderNuggetArt(canvas, found) {
@@ -1258,7 +1641,32 @@ class MainScene extends Phaser.Scene {
     noise.stop(t0 + 0.08)
   }
 
-  buildBakedBackground(worldWidth, worldHeight) {
+  /**
+   * Raster grass onto sand in a 50×50 opaque tile so baked map textures upload cleanly to WebGL
+   * (straight-alpha / premultiplied mismatches on large transparent canvases were showing as solid black).
+   */
+  ensureOpaqueGrassTerrainTile() {
+    if (this.textures.exists(GROUND_GRASS_OPAQUE_KEY)) return
+    if (!this.textures.exists(GROUND_GRASS_KEY)) return
+    const src = this.textures.get(GROUND_GRASS_KEY).getSourceImage()
+    if (!src) return
+    const ts = DIG_WORLD_TILE
+    const sw = Math.max(1, src.naturalWidth || src.width || ts)
+    const sh = Math.max(1, src.naturalHeight || src.height || ts)
+    const c = document.createElement('canvas')
+    c.width = ts
+    c.height = ts
+    const x = c.getContext('2d', { alpha: false })
+    x.fillStyle = '#FFDE91'
+    x.fillRect(0, 0, ts, ts)
+    const ox = Math.floor((ts - sw) / 2)
+    const oy = Math.floor((ts - sh) / 2)
+    x.drawImage(src, 0, 0, sw, sh, ox, oy, sw, sh)
+    this.textures.addCanvas(GROUND_GRASS_OPAQUE_KEY, c)
+  }
+
+  buildBakedBackground(worldWidth, worldHeight, grassTileKeys = new Set()) {
+    this.ensureOpaqueGrassTerrainTile()
     const tileSize = 1024
     const cols = Math.ceil(worldWidth / tileSize)
     const rows = Math.ceil(worldHeight / tileSize)
@@ -1285,7 +1693,7 @@ class MainScene extends Phaser.Scene {
         const h = Math.min(tileSize, worldHeight - y0)
 
         const key = `bg_${tx}_${ty}`
-        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h))
+        this.textures.addCanvas(key, this.renderBackgroundTileToCanvas(key, x0, y0, w, h, grassTileKeys))
 
         const img = this.add.image(x0, y0, key).setOrigin(0, 0)
         img.setDepth(DEPTH_TERRAIN)
@@ -1336,6 +1744,191 @@ class MainScene extends Phaser.Scene {
     }
   }
 
+  /** Decorative emu + kangaroo: clustered spawns, no physics; see `updateWildlife`. */
+  spawnAmbientWildlife(worldWidth, worldHeight) {
+    if (this.wildlife) {
+      for (const w of this.wildlife) {
+        if (w.sprite?.destroy) w.sprite.destroy()
+      }
+    }
+    this.wildlife = []
+    if (!this.textures.exists(WILDLIFE_EMU_KEY) || !this.textures.exists(WILDLIFE_KANGAROO_KEY)) return
+
+    const margin = 130
+    const rng = new Phaser.Math.RandomDataGenerator(['wildlife', this.worldSeed])
+    const nClusters = 5 + rng.integerInRange(0, 2)
+    const centers = []
+    for (let c = 0; c < nClusters; c++) {
+      centers.push({
+        x: rng.realInRange(margin, worldWidth - margin),
+        y: rng.realInRange(margin, worldHeight - margin)
+      })
+    }
+
+    const place = (textureKey, displayW, idx, label) => {
+      const cr = centers[rng.integerInRange(0, centers.length - 1)]
+      const ox = rng.realInRange(-105, 105)
+      const oy = rng.realInRange(-92, 92)
+      const x = Phaser.Math.Clamp(cr.x + ox, margin, worldWidth - margin)
+      const y = Phaser.Math.Clamp(cr.y + oy, margin, worldHeight - margin)
+      const img = this.add.image(x, y, textureKey).setOrigin(0.5, 1)
+      const dh = this.displayHeightForTextureWidth(textureKey, displayW)
+      if (dh) img.setDisplaySize(displayW, dh)
+      const wRng = new Phaser.Math.RandomDataGenerator(['wild-ai', this.worldSeed, label, idx])
+      const canFlee = wRng.frac() < 0.58
+      let fleeStartPx = 140
+      let fleeSafePx = 380
+      let fleeSp = 100
+      let fleeCap = 115
+      let fleeMaxMs = 4500
+      let fleeCommitChance = 0.55
+      if (canFlee) {
+        fleeStartPx = wRng.realInRange(72, 248)
+        fleeSafePx = fleeStartPx + wRng.realInRange(48, 300)
+        fleeSp = wRng.realInRange(62, 158)
+        fleeCap = wRng.realInRange(fleeSp * 1.05, fleeSp * 1.38)
+        fleeMaxMs = wRng.integerInRange(1900, 8200)
+        fleeCommitChance = wRng.realInRange(0.16, 0.9)
+      }
+      this.wildlife.push({
+        sprite: img,
+        vx: 0,
+        vy: 0,
+        mode: 'idle',
+        nextDecisionAt: this.time.now + rng.integerInRange(400, 5200) + idx * 120,
+        targetX: x,
+        targetY: y,
+        fleeSince: 0,
+        rng: wRng,
+        canFlee,
+        fleeStart2: canFlee ? fleeStartPx * fleeStartPx : Infinity,
+        fleeSafe2: canFlee ? fleeSafePx * fleeSafePx : 0,
+        fleeSp,
+        fleeCap,
+        fleeMaxMs,
+        fleeCommitChance,
+        nextFleeAttemptAt: 0
+      })
+    }
+
+    for (let i = 0; i < 10; i++) place(WILDLIFE_EMU_KEY, 56, i, 'emu')
+    for (let i = 0; i < 10; i++) place(WILDLIFE_KANGAROO_KEY, 55, i, 'roo')
+  }
+
+  /**
+   * Slow wander + idle pauses; optional flee from player (per-creature odds, distances, and speed).
+   */
+  updateWildlife(dt) {
+    if (!this.wildlife?.length || !this.player) return
+    const px = this.player.x
+    const py = this.player.y
+    const b = this.physics.world.bounds
+    const margin = 72
+    const wmin = b.x + margin
+    const wmax = b.x + b.width - margin
+    const ymin = b.y + margin
+    const ymax = b.y + b.height - margin
+    const now = this.time.now
+    const frozen = this.encounterOpen || this.bagOpen
+
+    const wanderSp = 17
+
+    for (const w of this.wildlife) {
+      const s = w.sprite
+      if (!s?.active) continue
+
+      if (frozen) {
+        w.vx = 0
+        w.vy = 0
+        continue
+      }
+
+      const dx = s.x - px
+      const dy = s.y - py
+      const d2 = dx * dx + dy * dy
+
+      if (w.mode === 'flee') {
+        if (d2 > w.fleeSafe2 || now - w.fleeSince > w.fleeMaxMs) {
+          w.mode = 'idle'
+          w.vx = 0
+          w.vy = 0
+          w.nextDecisionAt = now + w.rng.integerInRange(1600, 4800)
+          w.nextFleeAttemptAt = 0
+        }
+      } else if (w.canFlee && d2 < w.fleeStart2 && d2 > 6) {
+        if (now >= (w.nextFleeAttemptAt || 0)) {
+          if (w.rng.frac() < w.fleeCommitChance) {
+            w.mode = 'flee'
+            w.fleeSince = now
+            w.nextFleeAttemptAt = 9e8
+          } else {
+            w.nextFleeAttemptAt = now + w.rng.integerInRange(140, 1500)
+          }
+        }
+      } else if (w.canFlee && d2 > w.fleeStart2 * 1.8225) {
+        w.nextFleeAttemptAt = 0
+      }
+
+      let wantX = 0
+      let wantY = 0
+
+      if (w.mode === 'flee' && d2 > 9) {
+        const inv = 1 / Math.sqrt(d2)
+        wantX = dx * inv * w.fleeSp
+        wantY = dy * inv * w.fleeSp
+      } else if (w.mode === 'wander') {
+        const tdx = w.targetX - s.x
+        const tdy = w.targetY - s.y
+        const td = Math.hypot(tdx, tdy)
+        if (td < 12) {
+          w.mode = 'idle'
+          w.vx = 0
+          w.vy = 0
+          w.nextDecisionAt = now + w.rng.integerInRange(2200, 5600)
+        } else {
+          wantX = (tdx / td) * wanderSp
+          wantY = (tdy / td) * wanderSp
+        }
+      } else if (w.mode === 'idle' && now >= w.nextDecisionAt) {
+        if (w.rng.frac() < 0.36) {
+          const ang = w.rng.frac() * Math.PI * 2
+          const dist = w.rng.realInRange(40, 96)
+          w.targetX = Phaser.Math.Clamp(s.x + Math.cos(ang) * dist, wmin, wmax)
+          w.targetY = Phaser.Math.Clamp(s.y + Math.sin(ang) * dist, ymin, ymax)
+          w.mode = 'wander'
+          w.nextDecisionAt = now + 1e9
+        } else {
+          w.nextDecisionAt = now + w.rng.integerInRange(1800, 4600)
+        }
+      }
+
+      const steer = w.mode === 'flee' ? 0.1 : w.mode === 'wander' ? 0.052 : 0.078
+      const k = 1 - Math.pow(1 - steer, dt * 60)
+      w.vx = Phaser.Math.Linear(w.vx, wantX, k)
+      w.vy = Phaser.Math.Linear(w.vy, wantY, k)
+
+      if (w.mode === 'idle') {
+        w.vx *= Math.pow(0.9, dt * 60)
+        w.vy *= Math.pow(0.9, dt * 60)
+      }
+
+      const cap = w.mode === 'flee' ? w.fleeCap : w.mode === 'wander' ? 18 : 5
+      let sp = Math.hypot(w.vx, w.vy)
+      if (sp > cap) {
+        const inv = cap / sp
+        w.vx *= inv
+        w.vy *= inv
+      }
+
+      s.x += w.vx * dt
+      s.y += w.vy * dt
+      if (s.x < wmin) s.x = wmin
+      else if (s.x > wmax) s.x = wmax
+      if (s.y < ymin) s.y = ymin
+      else if (s.y > ymax) s.y = ymax
+    }
+  }
+
   /**
    * Depth from world Y at sprite feet (bottom edge): `y + displayHeight * (1 - originY)`.
    * Player default origin (0.5, 0.5) → `y + displayHeight * 0.5`; trees/bushes use their set origins.
@@ -1347,6 +1940,13 @@ class MainScene extends Phaser.Scene {
     return Math.floor(feetY)
   }
 
+  syncDetectorReadoutPosition() {
+    if (!this.detectorReadout || !this.player) return
+    const dw = this.player.displayWidth
+    const dh = this.player.displayHeight
+    this.detectorReadout.setPosition(this.player.x + dw * 0.5 + 2, this.player.y - dh * 0.5 - 2)
+  }
+
   syncDepthObjects() {
     if (!this.depthObjects) return
     for (const o of this.depthObjects) {
@@ -1355,8 +1955,9 @@ class MainScene extends Phaser.Scene {
     }
   }
 
-  renderBackgroundTileToCanvas(key, x0, y0, w, h) {
+  renderBackgroundTileToCanvas(key, x0, y0, w, h, grassTileKeys = new Set()) {
     const ground = '#FFDE91'
+    const ts = DIG_WORLD_TILE
 
     const canvas = document.createElement('canvas')
     canvas.width = w
@@ -1366,19 +1967,129 @@ class MainScene extends Phaser.Scene {
     ctx.fillStyle = ground
     ctx.fillRect(0, 0, w, h)
 
+    if (grassTileKeys.size === 0 || !this.textures.exists(GROUND_GRASS_OPAQUE_KEY)) return canvas
+
+    const grassImg = this.textures.get(GROUND_GRASS_OPAQUE_KEY).getSourceImage()
+    if (!grassImg) return canvas
+    const gw = grassImg.naturalWidth || grassImg.width || ts
+    const gh = grassImg.naturalHeight || grassImg.height || ts
+    if (!gw || !gh) return canvas
+
+    const tx0 = Math.floor(x0 / ts)
+    const tx1 = Math.ceil((x0 + w) / ts)
+    const ty0 = Math.floor(y0 / ts)
+    const ty1 = Math.ceil((y0 + h) / ts)
+
+    const prevSmooth = ctx.imageSmoothingEnabled
+    ctx.imageSmoothingEnabled = false
+
+    for (let ty = ty0; ty < ty1; ty++) {
+      for (let tx = tx0; tx < tx1; tx++) {
+        if (!grassTileKeys.has(`${tx},${ty}`)) continue
+        const wx0 = tx * ts
+        const wy0 = ty * ts
+        const ix0 = Math.max(0, wx0 - x0)
+        const iy0 = Math.max(0, wy0 - y0)
+        const ix1 = Math.min(w, wx0 + ts - x0)
+        const iy1 = Math.min(h, wy0 + ts - y0)
+        const dw = ix1 - ix0
+        const dh = iy1 - iy0
+        if (dw <= 0 || dh <= 0) continue
+
+        // ~1 in 3 tiles: vertical flip (deterministic from grid coords)
+        const flipV = ((tx * 19 + ty * 23) % 3) === 0
+
+        const ccx = wx0 - x0 + ts * 0.5
+        const ccy = wy0 - y0 + ts * 0.5
+
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(ix0, iy0, dw, dh)
+        ctx.clip()
+        ctx.translate(ccx, ccy)
+        if (flipV) ctx.scale(1, -1)
+        ctx.drawImage(grassImg, 0, 0, gw, gh, -gw * 0.5, -gh * 0.5, gw, gh)
+        ctx.restore()
+      }
+    }
+
+    ctx.imageSmoothingEnabled = prevSmooth
+
     return canvas
   }
 
   generatePropsData(worldWidth, worldHeight) {
-    const cell = 50
+    const cell = DIG_WORLD_TILE
     const bushes = []
     const nCellX = Math.floor(worldWidth / cell)
     const nCellY = Math.floor(worldHeight / cell)
-    // Sparse: one deterministic roll per grid cell (~1.1% of cells)
+    /** Sparse grid bushes only; must match tree loop skip below. */
+    const BUSH_SCATTER_FRAC = 0.0075
+    const edgeM = 140
+    const clampWorld = (v, lo, hi) => Phaser.Math.Clamp(v, lo, hi)
+
+    /** Uniform random point in an axis-aligned ellipse (sqrt rule for area-uniform radius). */
+    const pointInEllipse = (rng, cx, cy, rx, ry) => {
+      const ang = rng.frac() * Math.PI * 2
+      const rad = Math.sqrt(rng.frac())
+      return {
+        x: cx + Math.cos(ang) * rx * rad,
+        y: cy + Math.sin(ang) * ry * rad
+      }
+    }
+
+    // Big bush patches: large elliptical clusters (deterministic per seed).
+    const bushPatches = []
+    const area = worldWidth * worldHeight
+    const patchCount = Phaser.Math.Clamp(Math.floor(area / 6e6) + 8, 11, 18)
+    for (let pi = 0; pi < patchCount; pi++) {
+      const prng = new Phaser.Math.RandomDataGenerator(['prospector-bush-patch', this.worldSeed, pi])
+      const pcx = prng.realInRange(edgeM, worldWidth - edgeM)
+      const pcy = prng.realInRange(edgeM, worldHeight - edgeM)
+      const rx = prng.realInRange(160, 340)
+      const ry = prng.realInRange(135, 300)
+      bushPatches.push({ cx: pcx, cy: pcy, rx, ry })
+      const nInPatch = prng.integerInRange(22, 48)
+      for (let bi = 0; bi < nInPatch; bi++) {
+        const brng = new Phaser.Math.RandomDataGenerator(['prospector-bush-patch-bush', this.worldSeed, pi, bi])
+        const p = pointInEllipse(brng, pcx, pcy, rx, ry)
+        const x = clampWorld(p.x, edgeM * 0.5, worldWidth - edgeM * 0.5)
+        const y = clampWorld(p.y, edgeM * 0.5, worldHeight - edgeM * 0.5)
+        bushes.push({
+          x,
+          y,
+          w: brng.realInRange(38, 58)
+        })
+      }
+    }
+
+    // Terrain grass under big bush patches: same 50px tile grid as digging (`tileKey` format).
+    const grassTileKeys = new Set()
+    const wts = DIG_WORLD_TILE
+    for (const p of bushPatches) {
+      const { cx, cy, rx, ry } = p
+      const txStart = Math.max(0, Math.floor((cx - rx) / wts))
+      const txEnd = Math.min(Math.ceil(worldWidth / wts), Math.ceil((cx + rx) / wts))
+      const tyStart = Math.max(0, Math.floor((cy - ry) / wts))
+      const tyEnd = Math.min(Math.ceil(worldHeight / wts), Math.ceil((cy + ry) / wts))
+      const invRx = 1 / Math.max(rx, 1e-6)
+      const invRy = 1 / Math.max(ry, 1e-6)
+      for (let tx = txStart; tx < txEnd; tx++) {
+        for (let ty = tyStart; ty < tyEnd; ty++) {
+          const mx = tx * wts + wts * 0.5
+          const my = ty * wts + wts * 0.5
+          const dx = (mx - cx) * invRx
+          const dy = (my - cy) * invRy
+          if (dx * dx + dy * dy <= 1) grassTileKeys.add(`${tx},${ty}`)
+        }
+      }
+    }
+
+    // Sparse singletons between patches (~0.75% of cells; patches carry most of the foliage)
     for (let ty = 2; ty < nCellY - 2; ty++) {
       for (let tx = 2; tx < nCellX - 2; tx++) {
         const cellRng = new Phaser.Math.RandomDataGenerator(['prospector-bush', this.worldSeed, tx, ty])
-        if (cellRng.frac() >= 0.011) continue
+        if (cellRng.frac() >= BUSH_SCATTER_FRAC) continue
         const ox = cellRng.realInRange(-8, 8)
         const oy = cellRng.realInRange(-8, 8)
         const cx = tx * cell + cell * 0.5 + ox
@@ -1392,11 +2103,11 @@ class MainScene extends Phaser.Scene {
     }
 
     const trees = []
-    // Sparse trees: skip bush cells; ~0.7% of remaining cells (2× prior density)
+    // Sparse trees: skip scatter-bush cells; ~0.7% of remaining cells (2× prior density)
     for (let ty = 4; ty < nCellY - 4; ty++) {
       for (let tx = 4; tx < nCellX - 4; tx++) {
         const bushRng = new Phaser.Math.RandomDataGenerator(['prospector-bush', this.worldSeed, tx, ty])
-        if (bushRng.frac() < 0.011) continue
+        if (bushRng.frac() < BUSH_SCATTER_FRAC) continue
         const treeRng = new Phaser.Math.RandomDataGenerator(['prospector-tree', this.worldSeed, tx, ty])
         if (treeRng.frac() >= 0.007) continue
         const ox = treeRng.realInRange(-14, 14)
@@ -1409,7 +2120,31 @@ class MainScene extends Phaser.Scene {
       }
     }
 
-    return { bushes, trees }
+    // Extra grass tiles: biased near bushes/trees, plus a little open-ground scatter (same tile grid).
+    const floraRefs = []
+    for (const b of bushes) floraRefs.push({ x: b.x, y: b.y })
+    for (const t of trees) floraRefs.push({ x: t.x, y: t.y })
+    if (floraRefs.length) {
+      for (let i = 0; i < 1200; i++) {
+        const grng = new Phaser.Math.RandomDataGenerator(['prospector-grass-flora', this.worldSeed, i])
+        if (grng.frac() > 0.48) continue
+        const f = floraRefs[grng.integerInRange(0, floraRefs.length - 1)]
+        const ox = grng.realInRange(-125, 125)
+        const oy = grng.realInRange(-105, 105)
+        const tx = Math.floor((f.x + ox) / wts)
+        const ty = Math.floor((f.y + oy) / wts)
+        if (tx >= 1 && ty >= 1 && tx < nCellX - 1 && ty < nCellY - 1) grassTileKeys.add(`${tx},${ty}`)
+      }
+    }
+    for (let i = 0; i < 220; i++) {
+      const grng = new Phaser.Math.RandomDataGenerator(['prospector-grass-open', this.worldSeed, i])
+      if (grng.frac() > 0.06) continue
+      const tx = grng.integerInRange(3, nCellX - 4)
+      const ty = grng.integerInRange(3, nCellY - 4)
+      grassTileKeys.add(`${tx},${ty}`)
+    }
+
+    return { bushes, trees, bushPatches, grassTileKeys }
   }
 
   /**
@@ -1418,7 +2153,7 @@ class MainScene extends Phaser.Scene {
    */
   ensureNearPlayerTree(props, px, py, worldWidth, worldHeight) {
     const trees = props.trees || (props.trees = [])
-    const cell = 50
+    const cell = DIG_WORLD_TILE
     const treeRng = new Phaser.Math.RandomDataGenerator(['prospector-near-tree', this.worldSeed])
     const ty = Math.floor(py / cell)
     const treeY = (ty + 1) * cell - 3 + treeRng.realInRange(-4, 6)
@@ -1435,11 +2170,11 @@ class MainScene extends Phaser.Scene {
     const value = this.valueFromWeight(weightGrams, rarity)
     let depth = this.rollGoldDepthLayers(rng, weightGrams, rarity)
     if (clusterMode === 'shallow' && rng.frac() < 0.74) {
-      depth = Math.min(depth, rng.integerInRange(2, 7))
+      depth = Math.min(depth, rng.integerInRange(5, 11))
     } else if (clusterMode === 'deep' && rng.frac() < 0.65) {
-      depth = Math.max(depth, rng.integerInRange(7, 16))
+      depth = Math.max(depth, rng.integerInRange(12, 22))
     }
-    depth = Phaser.Math.Clamp(depth, 1, this.dig.maxDepth)
+    depth = Phaser.Math.Clamp(depth, 5, this.dig.maxDepth)
 
     const node = this.add.circle(x, y, 8, 0xcaa33a, 1).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
     const ring = this.add.circle(x, y, 14).setStrokeStyle(2, 0xffe08a, 0.85).setVisible(false).setDepth(DEPTH_REVEALED_FIND)
@@ -1613,7 +2348,7 @@ class MainScene extends Phaser.Scene {
       const usedLocal = [{ x: anchor.x, y: anchor.y }]
 
       if (roll < 0.36 && goldLeft > 0) {
-        // Shallow patch: a few small nuggets, easy depth
+        // Shallow patch: small nuggets, still mid-depth (not surface paydirt)
         const n = rng.integerInRange(2, 4)
         for (let i = 0; i < n && goldLeft > 0; i++) {
           const p = clusterPointNear(anchor.x, anchor.y, usedLocal, 36)
@@ -1667,8 +2402,8 @@ class MainScene extends Phaser.Scene {
   }
 
   /**
-   * Gold burial depth 1..maxDepth: most finds 3–6 taps; layer 1 uncommon; >10 rare; >25 very rare; ~50 extreme.
-   * Heavier nuggets skew deeper on average, with occasional shallow outliers.
+   * Gold burial depth: all nuggets at least ~5 layers; ~72% land in 5–15 digs (triangular toward ~10).
+   * Tails go deeper; heavier pieces and higher tiers skew slightly deeper. No “surface nugget” outliers.
    */
   rollGoldDepthLayers(rng, weightGrams, rarity) {
     const maxD = this.dig.maxDepth
@@ -1676,24 +2411,19 @@ class MainScene extends Phaser.Scene {
 
     let d
     const u = rng.frac()
-    if (u < 0.61) {
-      const v = rng.frac()
-      if (v < 0.04) d = 1
-      else if (v < 0.11) d = 2
-      else {
-        d = rng.integerInRange(3, 6)
-        if (rng.frac() < 0.22) d += rng.integerInRange(-1, 1)
-      }
-    } else if (u < 0.89) {
-      d = rng.integerInRange(7, 12)
-    } else if (u < 0.966) {
-      d = rng.integerInRange(13, 20)
-    } else if (u < 0.992) {
-      d = rng.integerInRange(21, 30)
-    } else if (u < 0.9974) {
-      d = rng.integerInRange(31, 42)
+    if (u < 0.72) {
+      const a = rng.integerInRange(5, 15)
+      const b = rng.integerInRange(5, 15)
+      d = Math.round((a + b) / 2)
+      d = Phaser.Math.Clamp(d, 5, 15)
+    } else if (u < 0.88) {
+      d = rng.integerInRange(16, 26)
+    } else if (u < 0.965) {
+      d = rng.integerInRange(22, 38)
+    } else if (u < 0.993) {
+      d = rng.integerInRange(36, Math.min(55, maxD))
     } else {
-      d = rng.integerInRange(43, maxD)
+      d = rng.integerInRange(Math.min(44, maxD - 1), maxD)
     }
 
     if (name === 'Legendary' && rng.frac() < 0.36) d += rng.integerInRange(2, 10)
@@ -1704,11 +2434,10 @@ class MainScene extends Phaser.Scene {
 
     const massT = Phaser.Math.Clamp(Math.log1p(weightGrams) / Math.log1p(220), 0, 1)
     if (rng.frac() < 0.46 * massT) d += rng.integerInRange(1, 5)
-    if (rng.frac() < 0.056) d -= rng.integerInRange(1, 4)
 
-    d = Phaser.Math.Clamp(d, 1, maxD)
-    if (rng.frac() < 0.21) d += rng.integerInRange(-1, 1)
-    return Phaser.Math.Clamp(d, 1, maxD)
+    d = Phaser.Math.Clamp(d, 5, maxD)
+    if (rng.frac() < 0.18) d += rng.integerInRange(-1, 1)
+    return Phaser.Math.Clamp(d, 5, maxD)
   }
 
   /** Junk can land anywhere 1..maxDepth; mixes shallow ambiguity with rare deep decoys. */
@@ -1776,8 +2505,11 @@ class MainScene extends Phaser.Scene {
   }
 
   rollNuggetWeightGrams(rng) {
-    const ep = this.worldGen?.epicChanceMul ?? 1
-    const lg = this.worldGen?.legendaryChanceMul ?? 1
+    const rush = this._goldRush ? GOLD_RUSH_WEIGHT_CHANCE_MUL : 1
+    const ep0 = this.worldGen?.epicChanceMul ?? 1
+    const lg0 = this.worldGen?.legendaryChanceMul ?? 1
+    const ep = ep0 * rush
+    const lg = lg0 * rush
 
     const u0 = Phaser.Math.Clamp(rng.frac(), 1e-12, 1 - 1e-12)
     let grams = -Math.log(1 - u0) * 0.52
@@ -1785,19 +2517,23 @@ class MainScene extends Phaser.Scene {
     if (rng.frac() < 0.064) grams += rng.realInRange(0.35, 6.5)
 
     // Log-uniform heavy veins: medium masses uncommon, huge masses exponentially rare (no hard cap).
-    const pMed = Math.min(0.016 * ep, 0.2)
+    const pMedRaw = 0.016 * ep
+    const pMed = this._goldRush ? pMedRaw : Math.min(pMedRaw, 0.2)
     if (rng.frac() < pMed) {
       grams += Math.exp(rng.realInRange(Math.log(3.2), Math.log(240)))
     }
 
     // Colossal / mythic tail — intentionally rarer than legacy lump odds so random legendaries stay scarce
     // beyond the single guaranteed legendary nugget per map.
-    const pLeg = Math.min(0.00038 * lg, 0.042)
+    const pLegRaw = 0.00038 * lg
+    const pLeg = this._goldRush ? pLegRaw : Math.min(pLegRaw, 0.042)
     if (rng.frac() < pLeg) {
       grams += Math.exp(rng.realInRange(Math.log(14), Math.log(16000)))
     }
 
-    if (grams < 900 && rng.frac() < 0.0034 * Math.min(1.12, ep)) {
+    const bonusPRaw = this._goldRush ? 0.0034 * ep0 * rush : 0.0034 * Math.min(1.12, ep0) * rush
+    const bonusP = this._goldRush ? bonusPRaw : Math.min(0.065, bonusPRaw)
+    if (grams < 900 && rng.frac() < bonusP) {
       grams += Math.exp(rng.realInRange(Math.log(1.6), Math.log(520)))
     }
 
@@ -1854,6 +2590,12 @@ class MainScene extends Phaser.Scene {
 
   formatGrams(g) {
     if (!Number.isFinite(g) || g < 0) return '0g'
+    if (g > 1000) {
+      const kg = g / 1000
+      if (kg >= 100) return `${kg.toFixed(0)}kg`
+      if (kg >= 10) return `${kg.toFixed(1)}kg`
+      return `${kg.toFixed(2)}kg`
+    }
     if (g >= 100) return `${g.toFixed(0)}g`
     if (g >= 10) return `${g.toFixed(1)}g`
     if (g >= 1) return `${g.toFixed(2)}g`
@@ -1965,6 +2707,12 @@ class MainScene extends Phaser.Scene {
     // Dig affects the current tile only (layered excavation)
     const { tx, ty } = this.getTileAt(px, py)
     const current = this.getDepthAtTile(tx, ty)
+    // Soil is 1..maxDepth. Stratum hardClayDepth is impenetrable — no deeper storage.
+    if (current >= this.dig.maxDepth) {
+      this.handleHardClayStrike()
+      return
+    }
+
     const next = Math.min(this.dig.maxDepth, current + 1)
     this.setDepthAtTile(tx, ty, next)
     // Recompute detector immediately so each layer feels responsive (not 200ms stale).
@@ -1974,6 +2722,7 @@ class MainScene extends Phaser.Scene {
     this.digSound()
     if (this.dirtParticles) {
       const ts = this.dig.tileSize
+      this._digParticleTint = this.digParticleTintForDepth(next)
       this.dirtParticles.emitParticleAt(tx * ts + ts / 2, ty * ts + ts / 2, 6)
     }
 
@@ -2035,9 +2784,61 @@ class MainScene extends Phaser.Scene {
       this.openEncounter(found, found.displayName)
     }
 
+    this.sessionFindsLog.push(found)
+    this.refreshFindsHud()
+
     if (this.bagOpen) this.renderBag()
     this.refreshGoldLeftHud()
     if (!this.encounterOpen) this.releaseDetectorBeeps()
+    this.syncDebugGoldOverlay()
+  }
+
+  /** Dev-only: remove buried-gold debug markers (does not touch gameplay state). */
+  clearDebugGoldOverlay() {
+    if (!this.targets) return
+    for (const t of this.targets) {
+      const d = t._debugGoldDot
+      if (d && d.scene) {
+        d.destroy()
+        t._debugGoldDot = undefined
+      }
+    }
+  }
+
+  /** Bright fill for dev gold dots (Common/Uncommon/Rare = pink, Epic = purple, Legendary = blue). */
+  debugGoldOverlayFill(rarityName) {
+    const n = rarityName || 'Common'
+    if (n === 'Legendary') return 0x1fb6ff
+    if (n === 'Epic') return 0xc94dff
+    return 0xff2d8a
+  }
+
+  /** Dev-only: coloured dots for buried gold when “Show Gold” is on. O(targets) on demand, not per frame. */
+  syncDebugGoldOverlay() {
+    if (!this.targets) return
+    if (!this._showDebugGold) {
+      this.clearDebugGoldOverlay()
+      return
+    }
+    const stroke = 0xffffff
+    for (const t of this.targets) {
+      if (t.type === 'gold' && !t.revealed) {
+        const fill = this.debugGoldOverlayFill(t.rarity?.name)
+        if (!t._debugGoldDot) {
+          t._debugGoldDot = this.add
+            .circle(t.x, t.y, 6, fill, 1)
+            .setStrokeStyle(2, stroke, 0.92)
+            .setDepth(DEPTH_DEBUG_HIDDEN_GOLD)
+        } else {
+          t._debugGoldDot.setFillStyle(fill, 1)
+          t._debugGoldDot.setStrokeStyle(2, stroke, 0.92)
+          t._debugGoldDot.setPosition(t.x, t.y)
+        }
+      } else if (t._debugGoldDot) {
+        t._debugGoldDot.destroy()
+        t._debugGoldDot = undefined
+      }
+    }
   }
 
   update() {
@@ -2076,6 +2877,9 @@ class MainScene extends Phaser.Scene {
       body.setVelocity(vx * speed, vy * speed)
     }
 
+    const wildlifeDt = Math.min(this.game.loop.delta / 1000, 0.05)
+    this.updateWildlife(wildlifeDt)
+
     // Buried-target detector (gold + junk); refresh faster when the return is hot.
     if (!this.encounterOpen && !this.bagOpen && this.time.now >= this.nextDetectorUpdateAtMs) {
       const buried = this.nearestBuriedTargetInfo(this.player.x, this.player.y)
@@ -2095,34 +2899,51 @@ class MainScene extends Phaser.Scene {
       const maxRange = 880
       this.cachedCloseness = Phaser.Math.Clamp(1 - eff / maxRange, 0, 1)
 
-      this.hudSet('detector', String(detector))
       this.hudSet('signal', this.cachedSignal)
+
+      if (this.detectorReadout) this.detectorReadout.setText(String(detector))
 
       const fastRefresh = detector >= 52 || locked || (buried.sameTile && buried.depthRemaining <= 4)
       this.nextDetectorUpdateAtMs = this.time.now + (fastRefresh ? 90 : 200)
     }
 
-    // Subtle HTML pulse when close (no layout thrash: just opacity)
-    const detEl = this.hud?.detector
-    if (detEl) {
+    // Subtle pulse when close (world readout alpha)
+    const detRead = this.detectorReadout
+    if (detRead) {
       const pulse = this.cachedDetectorLocked || this.cachedDetector >= 72
       if (pulse) {
         const rate = this.cachedDetectorLocked ? 0.022 : 0.014
         const t = this.time.now * rate
         const a = 0.78 + 0.22 * (0.5 + 0.5 * Math.sin(t))
-        detEl.style.opacity = String(a)
+        detRead.setAlpha(a)
       } else if (this.cachedDetector >= 48) {
         const t = this.time.now * 0.011
         const a = 0.88 + 0.12 * (0.5 + 0.5 * Math.sin(t))
-        detEl.style.opacity = String(a)
+        detRead.setAlpha(a)
       } else {
-        detEl.style.opacity = '1'
+        detRead.setAlpha(1)
       }
     }
 
-    // Dig before detector beeps so a successful find suppresses beeps in the same frame.
-    if (!this.encounterOpen && !this.bagOpen && this.digKey && Phaser.Input.Keyboard.JustDown(this.digKey)) {
-      this.tryDig()
+    // Keep detector number solid black (no color flashing)
+    if (detRead) detRead.setColor('#000000')
+
+    // Space release: clear “must release Space” after overlays.
+    if (this.digKey && Phaser.Input.Keyboard.JustUp(this.digKey)) {
+      if (this._digHoldNeedsClear) this._digHoldNeedsClear = false
+    }
+
+    // Hold Space to dig at a fixed interval (first layer on key-down is immediate). Stops when
+    // encounter/bag opens, at bedrock (tryDig), or when Space is released. After closing an
+    // overlay while Space is still held, ignore digs until Space is released once.
+    if (!this.encounterOpen && !this.bagOpen && this.digKey?.isDown && !this._digHoldNeedsClear) {
+      const now = this.time.now
+      const interval = this.dig.holdDigIntervalMs
+      const immediate = Phaser.Input.Keyboard.JustDown(this.digKey)
+      if (immediate || now - this._lastHoldDigAtMs >= interval) {
+        this._lastHoldDigAtMs = now
+        this.tryDig()
+      }
     }
 
     // Beep rate + pitch from effective distance, depth progress, and buried “mass” (gold or junk — stays ambiguous).
@@ -2167,9 +2988,6 @@ class MainScene extends Phaser.Scene {
       }
     }
 
-    // Keep detector number solid black (no color flashing)
-    if (detEl) detEl.style.color = '#0b0b0b'
-
     // FPS counter update (4Hz)
     if (this.time.now >= this.nextFpsUpdateAtMs) {
       const fps = this.game.loop.actualFps
@@ -2177,10 +2995,14 @@ class MainScene extends Phaser.Scene {
       this.nextFpsUpdateAtMs = this.time.now + 250
     }
 
-    // Encounter close (Enter continues). Space stays reserved for digging only.
-    if (this.encounterOpen && this.keyEnter && Phaser.Input.Keyboard.JustDown(this.keyEnter)) {
-      this.closeEncounter()
-      return
+    // Encounter dismiss when linger finished: Enter or Space (dig key is Space in-world).
+    if (this.encounterOpen && this.canDismissEncounter()) {
+      const enterDown = this.keyEnter && Phaser.Input.Keyboard.JustDown(this.keyEnter)
+      const spaceDown = this.digKey && Phaser.Input.Keyboard.JustDown(this.digKey)
+      if (enterDown || spaceDown) {
+        this.closeEncounter()
+        return
+      }
     }
 
     // Bag hotkey
@@ -2194,6 +3016,7 @@ class MainScene extends Phaser.Scene {
       return
     }
     } finally {
+      this.syncDetectorReadoutPosition()
       this.syncDepthObjects()
     }
   }

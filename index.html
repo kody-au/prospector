@@ -111,33 +111,6 @@
         transform: translateY(1px);
       }
 
-      /* Make the detector feel like an old prospecting instrument */
-      #hud .detector {
-        display: grid;
-        grid-template-columns: 1fr auto;
-        align-items: baseline;
-        gap: 10px;
-        padding: 0;
-        border-radius: 0;
-        border: none;
-        box-shadow: none;
-        background: transparent;
-      }
-
-      #hud .detector .label {
-        color: var(--ink);
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-        font-size: 11px;
-      }
-
-      #hud .detector .value {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 18px;
-        letter-spacing: 0.04em;
-        color: var(--ink);
-      }
-
       #hud .signal {
         color: var(--ink);
         letter-spacing: 0.03em;
@@ -162,11 +135,7 @@
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 16px;
         letter-spacing: 0.04em;
-        color: var(--ink);
-      }
-
-      #hud .help {
-        color: var(--ink);
+        color: #000;
       }
 
       #hud .leaderboard {
@@ -271,6 +240,130 @@
       #hud .world-gen label {
         cursor: pointer;
         user-select: none;
+      }
+
+      #hud .world-gen .hud-debug-gold-row input[type='checkbox'],
+      #hud .world-gen .hud-gold-rush-row input[type='checkbox'] {
+        grid-column: 2;
+        justify-self: end;
+        width: 14px;
+        height: 14px;
+        margin: 0;
+        cursor: pointer;
+      }
+
+      #hud .world-gen .hud-debug-gold-row input[type='checkbox'] {
+        accent-color: #ff4db8;
+      }
+
+      #hud .world-gen .hud-gold-rush-row input[type='checkbox'] {
+        accent-color: var(--brass);
+      }
+
+      /* Bottom-center: recent finds + session take (inherits #hud pointer-events: none) */
+      #hud .finds-strip {
+        position: fixed;
+        left: 50%;
+        bottom: 14px;
+        transform: translateX(-50%);
+        z-index: 2;
+        max-width: min(560px, calc(100vw - 260px));
+      }
+
+      #hud .finds-strip-inner {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 10px 8px;
+        border-radius: 10px;
+        border: 1px solid rgba(217, 210, 182, 0.22);
+        background: rgba(0, 0, 0, 0.1);
+        backdrop-filter: blur(2px);
+        color: var(--ink);
+      }
+
+      #hud .finds-total-line {
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 11px;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        opacity: 0.92;
+      }
+
+      #hud .finds-total-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 13px;
+        letter-spacing: 0.03em;
+        color: #000;
+        font-weight: 600;
+      }
+
+      #hud .finds-row {
+        display: flex;
+        flex-direction: row;
+        flex-wrap: nowrap;
+        gap: 8px;
+        justify-content: center;
+        align-items: flex-end;
+        max-width: 100%;
+        overflow-x: auto;
+        scrollbar-width: thin;
+      }
+
+      #hud .find-chip {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+        flex: 0 0 auto;
+        min-width: 46px;
+      }
+
+      #hud .find-chip img {
+        width: 34px;
+        height: 34px;
+        object-fit: contain;
+        border-radius: 4px;
+        border: 1px solid rgba(0, 0, 0, 0.12);
+        background: rgba(255, 255, 255, 0.22);
+      }
+
+      #hud .find-icon-ph {
+        width: 34px;
+        height: 34px;
+        border-radius: 4px;
+        border: 1px dashed rgba(0, 0, 0, 0.18);
+        background: rgba(255, 255, 255, 0.12);
+      }
+
+      #hud .find-meta {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 0;
+        font-size: 9px;
+        line-height: 1.15;
+        font-variant-numeric: tabular-nums;
+        opacity: 0.95;
+      }
+
+      #hud .find-meta .find-w {
+        color: #000;
+      }
+
+      #hud .find-meta .find-v {
+        color: #000;
+        font-weight: 600;
+      }
+
+      #hud .finds-empty {
+        font-size: 10px;
+        font-style: italic;
+        opacity: 0.72;
+        letter-spacing: 0.04em;
       }
 
       #hud .seed-btn {
@@ -626,16 +719,11 @@
     </div>
     <div id="hud" aria-hidden="true">
       <div class="panel">
-        <div class="detector">
-          <div class="label">Detector</div>
-          <div class="value accent" id="hud-detector">0</div>
-        </div>
         <div class="signal" id="hud-signal">Signal weak</div>
         <div class="gold-left">
           <span class="label">Gold on map (g)</span>
           <span class="value accent" id="hud-gold-left">0g</span>
         </div>
-        <div class="help" id="hud-help">WASD move • Space dig</div>
         <button class="bag" id="hud-bag" type="button">Bag</button>
         <div class="leaderboard" id="hud-leaderboard">Top Nuggets
 —</div>
@@ -661,8 +749,25 @@
           <span class="gen-val" id="gen-legendary-val">100%</span>
           <input type="range" id="gen-legendary" min="0" max="200" value="100" step="5" />
         </div>
+        <div class="gen-row hud-debug-gold-row">
+          <label for="hud-debug-show-gold" title="Developer: buried gold — pink common/rare, purple epic, blue legendary (no junk)">Show Gold</label>
+          <input type="checkbox" id="hud-debug-show-gold" />
+        </div>
+        <div class="gen-row hud-gold-rush-row">
+          <label for="hud-gold-rush" title="Testing: +10,000% odds for heavy gold veins on the next new seed (Epic/Legendary sliders still apply)">Gold rush</label>
+          <input type="checkbox" id="hud-gold-rush" />
+        </div>
       </div>
       <button class="seed-btn" id="hud-seed" type="button">New seed</button>
+      <div id="hud-finds" class="finds-strip" aria-live="polite" aria-label="Recent finds">
+        <div class="finds-strip-inner">
+          <div class="finds-total-line">
+            <span class="finds-total-label">Today's take</span>
+            <span class="finds-total-value" id="hud-finds-total">$0</span>
+          </div>
+          <div class="finds-row" id="hud-finds-items"></div>
+        </div>
+      </div>
     </div>
 
     <div id="encounter" class="" aria-hidden="true">
@@ -683,7 +788,7 @@
           </div>
         </div>
         <div class="footer">
-          <div>Press <span class="accent">Enter</span> to continue</div>
+          <div>Press <span class="accent">Enter</span> or <span class="accent">Space</span> to continue</div>
           <button class="close" id="encounter-close" type="button">Continue</button>
         </div>
       </div>
